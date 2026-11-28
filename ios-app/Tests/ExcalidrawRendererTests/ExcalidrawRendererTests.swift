@@ -1,0 +1,588 @@
+import CoreGraphics
+import ExcalidrawCore
+import ExcalidrawRenderer
+import Foundation
+import ImageIO
+import Metal
+import simd
+import Testing
+
+@Suite("ExcalidrawRendererTests")
+struct ExcalidrawRendererTests {
+
+    // MARK: - Struct Memory Layout Parity (Swift <-> MSL)
+
+    @Test func vertexAndUniformStructMemoryLayoutsMatchMSL() {
+        #expect(MemoryLayout<CanvasVertex>.stride == 48)
+        #expect(MemoryLayout<CanvasVertex>.alignment == 16)
+        #expect(MemoryLayout<CanvasVertex>.offset(of: \.color) == 0)
+        #expect(MemoryLayout<CanvasVertex>.offset(of: \.position) == 16)
+        #expect(MemoryLayout<CanvasVertex>.offset(of: \.uv) == 24)
+        #expect(MemoryLayout<CanvasVertex>.offset(of: \.edgeDistance) == 32)
+        #expect(MemoryLayout<CanvasVertex>.offset(of: \.halfWidth) == 36)
+        #expect(MemoryLayout<CanvasVertex>.offset(of: \.flags) == 40)
+        #expect(MemoryLayout<CanvasVertex>.offset(of: \.padding) == 44)
+
+        #expect(MemoryLayout<CameraUniforms>.stride == 64)
+        #expect(MemoryLayout<CameraUniforms>.alignment == 16)
+        #expect(MemoryLayout<CameraUniforms>.offset(of: \.viewportSize) == 0)
+        #expect(MemoryLayout<CameraUniforms>.offset(of: \.scrollX) == 8)
+        #expect(MemoryLayout<CameraUniforms>.offset(of: \.scrollY) == 12)
+        #expect(MemoryLayout<CameraUniforms>.offset(of: \.zoom) == 16)
+        #expect(MemoryLayout<CameraUniforms>.offset(of: \.pixelScale) == 20)
+        #expect(MemoryLayout<CameraUniforms>.offset(of: \.gridSpacing) == 24)
+        #expect(MemoryLayout<CameraUniforms>.offset(of: \.gridMode) == 28)
+        #expect(MemoryLayout<CameraUniforms>.offset(of: \.gridColor) == 32)
+        #expect(MemoryLayout<CameraUniforms>.offset(of: \.backgroundColor) == 48)
+    }
+
+    // MARK: - Color Parsing Tests
+
+    @Test func colorHexAndCSSParsing() throws {
+        // 6-digit hex
+        let blue = try #require(ColorParser.parseRGBA("#1971c2"))
+        #expect(abs(Double(blue.x) - 0x19 / 255.0) < 0.002)
+        #expect(abs(Double(blue.y) - 0x71 / 255.0) < 0.002)
+        #expect(abs(Double(blue.z) - 0xc2 / 255.0) < 0.002)
+        #expect(abs(Double(blue.w) - 1.0) < 0.001)
+
+        // 3-digit shorthand hex
+        let shortRed = try #require(ColorParser.parseRGBA("#f0a"))
+        #expect(abs(Double(shortRed.x) - 1.0) < 0.002)
+        #expect(abs(Double(shortRed.y) - 0.0) < 0.002)
+        #expect(abs(Double(shortRed.z) - 0xaa / 255.0) < 0.002)
+
+        // 4-digit & 8-digit hex with alpha
+        let hex8 = try #require(ColorParser.parseRGBA("#1e1e1e80"))
+        #expect(abs(Double(hex8.w) - 0x80 / 255.0) < 0.005)
+
+        let hex4 = try #require(ColorParser.parseRGBA("#0f08"))
+        #expect(abs(Double(hex4.y) - 1.0) < 0.002)
+        #expect(abs(Double(hex4.w) - 0x88 / 255.0) < 0.005)
+
+        // rgb() / rgba()
+        let rgba = try #require(ColorParser.parseRGBA("rgba(255, 128, 0, 0.5)"))
+        #expect(abs(Double(rgba.x) - 1.0) < 0.002)
+        #expect(abs(Double(rgba.y) - 128.0 / 255.0) < 0.005)
+        #expect(abs(Double(rgba.w) - 0.5) < 0.002)
+
+        // Transparent / none / empty
+        #expect(ColorParser.parseRGBA("transparent") == nil)
+        #expect(ColorParser.parseRGBA("none") == nil)
+        #expect(ColorParser.parseRGBA("") == nil)
+        #expect(ColorParser.isTransparent("transparent"))
+        #expect(ColorParser.isTransparent("#00000000"))
+        #expect(!ColorParser.isTransparent("#e7f5ff"))
+
+        // Opacity scaling
+        let faded = ColorParser.parseRGBA("#ff0000", opacityPercent: 40)
+        #expect(abs(Double(faded.x) - 1.0) < 0.002)
+        #expect(abs(Double(faded.w) - 0.4) < 0.002)
+    }
+
+    // MARK: - Tessellator Polygon, Stroke, Freedraw & Selection Tests
+
+    @Test func convexAndConcavePolygonEarClippingTriangulation() {
+        let color = SIMD4<Float>(0.2, 0.5, 0.9, 1.0)
+
+        // Convex square -> 2 triangles = 6 vertices.
+        let square: [SIMD2<Float>] = [
+            SIMD2(0, 0), SIMD2(100, 0), SIMD2(100, 80), SIMD2(0, 80)
+        ]
+        let squareVerts = Tessellator.triangulatePolygon(square, color: color)
+        #expect(squareVerts.count == 6)
+        assertFiniteBounds(squareVerts, minX: 0, maxX: 100, minY: 0, maxY: 80)
+
+        // Concave L-shape (6 vertices) -> 4 triangles = 12 vertices, exact area = 100*100 - 60*60 = 6400.
+        let lShape: [SIMD2<Float>] = [
+            SIMD2(0, 0),
+            SIMD2(100, 0),
+            SIMD2(100, 40),
+            SIMD2(40, 40),
+            SIMD2(40, 100),
+            SIMD2(0, 100),
+        ]
+        let lVerts = Tessellator.triangulatePolygon(lShape, color: color)
+        #expect(lVerts.count == 12)
+        assertFiniteBounds(lVerts, minX: 0, maxX: 100, minY: 0, maxY: 100)
+
+        var totalArea: Float = 0
+        for i in stride(from: 0, to: lVerts.count, by: 3) {
+            let a = lVerts[i].position
+            let b = lVerts[i + 1].position
+            let c = lVerts[i + 2].position
+            totalArea += abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) * 0.5
+        }
+        #expect(abs(totalArea - 6400.0) < 0.5)
+    }
+
+    @Test func polylineMiterBevelAndDashedSubdivision() {
+        let color = SIMD4<Float>(0.1, 0.1, 0.1, 1.0)
+
+        // Sharp hairpin corner verifies miter clamping -> bevel + round wedge without exploding coordinates.
+        let hairpin: [SIMD2<Float>] = [
+            SIMD2(0, 0),
+            SIMD2(100, 0),
+            SIMD2(10, 4),
+        ]
+        let verts = Tessellator.tessellatePolyline(hairpin, width: 4.0, color: color, closed: false)
+        #expect(verts.count > 12)
+        #expect(verts.count % 3 == 0)
+        assertFiniteBounds(verts, minX: -20, maxX: 120, minY: -20, maxY: 25)
+
+        // Dashed polyline subdivision produces multiple disjoint dashes.
+        let line: [SIMD2<Float>] = [SIMD2(0, 0), SIMD2(200, 0)]
+        let dashes = Tessellator.subdivideDashedPolyline(line, strokeStyle: "dashed", strokeWidth: 2.0, closed: false)
+        #expect(dashes.count > 5)
+        for dash in dashes {
+            #expect(dash.count >= 2)
+        }
+    }
+
+    @Test func variableWidthFreedrawRibbonTriangulation() {
+        let color = SIMD4<Float>(0.1, 0.2, 0.8, 0.9)
+        let points: [SIMD2<Float>] = [
+            SIMD2(0, 0),
+            SIMD2(15, 6),
+            SIMD2(35, 18),
+            SIMD2(60, 12),
+            SIMD2(85, 22),
+        ]
+        let halfWidths: [Float] = [0.8, 2.5, 5.0, 3.2, 0.9]
+        let verts = Tessellator.tessellateFreedrawRibbon(
+            points: points,
+            halfWidths: halfWidths,
+            color: color,
+            capSegments: 8
+        )
+
+        // 4 segments * 6 ribbon vertices + 2 semicircular caps * 8 * 3 vertices = 24 + 48 = 72.
+        #expect(verts.count == 72)
+        #expect(verts.count % 3 == 0)
+        assertFiniteBounds(verts, minX: -10, maxX: 95, minY: -10, maxY: 35)
+
+        // Verify variable half-width actually propagated into vertex attributes.
+        let ribbonVerts = verts.filter { $0.flags == CanvasVertex.Flags.strokeRibbon.rawValue }
+        let minHW = ribbonVerts.map(\.halfWidth).min() ?? 0
+        let maxHW = ribbonVerts.map(\.halfWidth).max() ?? 0
+        #expect(abs(minHW - 0.8) < 0.01)
+        #expect(abs(maxHW - 5.0) < 0.01)
+    }
+
+    @Test func selectionHandlesAndOverlayGeometry() throws {
+        let rect = ExcalidrawElement.makeRectangle(
+            id: "r1",
+            x: 100,
+            y: 50,
+            width: 200,
+            height: 120,
+            strokeColor: "#1971c2",
+            backgroundColor: "#e7f5ff",
+            seed: 42
+        )
+
+        let bounds = ElementGeometry.rotatedBoundingBox(of: rect)
+        let handles = Tessellator.selectionHandlePositions(for: bounds, zoom: 1.0)
+        // 8 resize handles + 1 rotation handle = 9 total.
+        #expect(handles.count == 9)
+        #expect(handles.contains(where: { $0.kind == .topLeft }))
+        #expect(handles.contains(where: { $0.kind == .bottomRight }))
+        #expect(handles.contains(where: { $0.kind == .rotation }))
+
+        // Rotation handle sits above the top edge.
+        let topHandle = try #require(handles.first(where: { $0.kind == .top })).position
+        let rotHandle = try #require(handles.first(where: { $0.kind == .rotation })).position
+        #expect(rotHandle.y < topHandle.y)
+        #expect(abs(rotHandle.x - topHandle.x) < 0.01)
+
+        let selectionMesh = Tessellator.tessellateSelection(
+            elements: [rect],
+            selectedIDs: ["r1"],
+            zoom: 2.0,
+            marqueeRect: CGRect(x: 10, y: 10, width: 80, height: 60)
+        )
+        #expect(selectionMesh.fillVertices.count > 0)
+        #expect(selectionMesh.strokeVertices.count > 0)
+        #expect(selectionMesh.fillVertices.count % 3 == 0)
+        #expect(selectionMesh.strokeVertices.count % 3 == 0)
+        assertAllVerticesFinite(selectionMesh.fillVertices)
+        assertAllVerticesFinite(selectionMesh.strokeVertices)
+    }
+
+    @Test func tessellatingAllExcalidrawShapeTypesProducesValidMeshes() {
+        let doc = makeRichTestDocument()
+        for el in doc.activeElements where el.type != .text && el.type != .image {
+            let mesh = Tessellator.tessellate(element: el)
+            #expect(mesh.totalVertexCount > 0)
+            #expect(mesh.fillVertices.count % 3 == 0)
+            #expect(mesh.strokeVertices.count % 3 == 0)
+            assertAllVerticesFinite(mesh.fillVertices)
+            assertAllVerticesFinite(mesh.strokeVertices)
+        }
+    }
+
+    // MARK: - CoreGraphics PNG & SVG Snapshot Renderer Tests
+
+    @Test func canvasSnapshotRendererProducesValidPNGAndSVGForMultiElementScene() throws {
+        let doc = makeRichTestDocument()
+
+        // 1. PNG rendering verification
+        let pngData = try #require(CanvasSnapshotRenderer.renderPNG(document: doc, scale: 2.0, padding: 32.0))
+        #expect(pngData.count > 512)
+
+        // Verify exact 8-byte PNG signature.
+        let pngMagic: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        #expect(Array(pngData.prefix(8)) == pngMagic)
+
+        // Decode PNG back via ImageIO and check dimensions & non-blank pixel content.
+        let source = try #require(CGImageSourceCreateWithData(pngData as CFData, nil))
+        let decoded = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        #expect(decoded.width > 400)
+        #expect(decoded.height > 250)
+        #expect(imageContainsNonBackgroundPixels(decoded))
+
+        // 2. SVG rendering verification
+        let svg = CanvasSnapshotRenderer.renderSVG(document: doc, padding: 32.0)
+        #expect(svg.contains("<svg "))
+        #expect(svg.contains("viewBox="))
+        #expect(svg.contains("<path "))
+        #expect(svg.contains("<text "))
+        #expect(svg.contains("API &amp; Gateway")) // XML escaping verified
+        #expect(svg.contains("Route?"))
+        #expect(svg.contains("Database"))
+        #expect(svg.contains("HTTP/2"))
+
+        // Validate SVG XML is strictly well-formed via Foundation XMLParser.
+        let xmlData = try #require(svg.data(using: .utf8))
+        let parser = XMLParser(data: xmlData)
+        #expect(parser.parse())
+    }
+
+    @Test func canvasSnapshotRendererHandlesEmptyDocumentCleanly() throws {
+        let empty = ExcalidrawDocument.empty()
+        let png = try #require(CanvasSnapshotRenderer.renderPNG(document: empty, scale: 1.0, padding: 16.0))
+        #expect(png.count > 64)
+        let svg = CanvasSnapshotRenderer.renderSVG(document: empty)
+        #expect(svg.contains("<svg "))
+        #expect(XMLParser(data: Data(svg.utf8)).parse())
+    }
+
+    // MARK: - Metal Shader Compilation, Offscreen GPU Rendering & Dirty-Flag Caching
+
+    @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+    func metalShaderLibraryCompilesCleanly() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let library = try device.makeLibrary(source: ShaderSources.metalSource, options: nil)
+        let names = Set(library.functionNames)
+        let expected: Set<String> = [
+            "fillVertex", "fillFragment",
+            "strokeVertex", "strokeFragment",
+            "gridVertex", "gridFragment",
+            "texturedVertex", "texturedFragment",
+        ]
+        #expect(expected.isSubset(of: names))
+    }
+
+    @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+    @MainActor
+    func metalCanvasRendererOffscreenRenderAndVertexCacheReuse() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let renderer = try #require(MetalCanvasRenderer(device: device))
+        renderer.gridMode = .dots
+
+        var doc = makeRichTestDocument()
+        var camera = CanvasCamera()
+        let viewport = CGSize(width: 800, height: 500)
+        if let bounds = ElementGeometry.sceneBounds(of: doc.activeElements) {
+            camera.fit(bounds: bounds, viewportSize: viewport, padding: 40)
+        }
+
+        let draft = ExcalidrawElement.makeRectangle(
+            id: "draft-preview",
+            x: 20,
+            y: 20,
+            width: 80,
+            height: 40,
+            strokeColor: "#e03131",
+            backgroundColor: "#fff5f5",
+            seed: 999
+        )
+
+        // Frame 1: cold cache -> tessellates all vector elements once.
+        let tex1 = try #require(
+            renderer.renderToTexture(
+                document: doc,
+                camera: camera,
+                size: viewport,
+                scale: 2.0,
+                selectedIDs: ["rect-api"],
+                draftElement: draft
+            )
+        )
+        #expect(tex1.width == 1600)
+        #expect(tex1.height == 1000)
+        #expect(metalTextureContainsNonWhitePixels(tex1))
+
+        let missesAfterFrame1 = renderer.cacheMissCount
+        let cachedCount = renderer.cachedElementCount
+        #expect(cachedCount >= 5)
+        #expect(missesAfterFrame1 == cachedCount)
+        #expect(renderer.cacheHitCount == 0)
+        #expect(renderer.textTextureCache.cachedTextCount >= 3)
+
+        // Frame 2: pan + zoom camera -> ZERO re-tessellations (100% cache hit).
+        camera.pan(screenDelta: CGSize(width: 30, height: -20))
+        camera.zoomAt(screenPoint: CGPoint(x: 400, y: 250), factor: 1.25)
+        let tex2 = try #require(
+            renderer.renderToTexture(
+                document: doc,
+                camera: camera,
+                size: viewport,
+                scale: 2.0,
+                selectedIDs: ["rect-api"]
+            )
+        )
+        #expect(tex2.width == 1600)
+        #expect(renderer.cacheMissCount == missesAfterFrame1)
+        #expect(renderer.cacheHitCount == cachedCount)
+
+        // Frame 3: bump version of exactly one element -> only 1 cache miss.
+        if let idx = doc.elements.firstIndex(where: { $0.id == "rect-api" }) {
+            doc.elements[idx].x += 12
+            doc.elements[idx].bumpVersion()
+        }
+        _ = renderer.renderToTexture(document: doc, camera: camera, size: viewport, scale: 2.0)
+        #expect(renderer.cacheMissCount == missesAfterFrame1 + 1)
+        #expect(renderer.cacheHitCount == cachedCount + (cachedCount - 1))
+    }
+
+    // MARK: - Fixtures & Pixel Inspection Helpers
+
+    private func makeRichTestDocument() -> ExcalidrawDocument {
+        var rect = ExcalidrawElement.makeRectangle(
+            id: "rect-api",
+            x: 60,
+            y: 80,
+            width: 180,
+            height: 90,
+            strokeColor: "#1971c2",
+            backgroundColor: "#e7f5ff",
+            fillStyle: FillStyle.solid.rawValue,
+            strokeWidth: 2,
+            roughness: 1,
+            seed: 101
+        )
+        rect.boundElements = [
+            BoundElement(id: "txt-api", type: "text"),
+            BoundElement(id: "arrow-1", type: "arrow"),
+        ]
+
+        let boundText = ExcalidrawElement.makeText(
+            id: "txt-api",
+            text: "API & Gateway\n(v2)",
+            x: 80,
+            y: 100,
+            strokeColor: "#1971c2",
+            fontSize: 18,
+            fontFamily: 5,
+            textAlign: TextAlign.center.rawValue,
+            verticalAlign: VerticalAlign.middle.rawValue,
+            containerId: "rect-api",
+            seed: 102
+        )
+
+        let diamond = ExcalidrawElement.makeDiamond(
+            id: "diamond-route",
+            x: 320,
+            y: 70,
+            width: 140,
+            height: 110,
+            strokeColor: "#e67700",
+            backgroundColor: "#fff4e6",
+            fillStyle: FillStyle.hachure.rawValue,
+            strokeWidth: 2,
+            roughness: 1,
+            seed: 103
+        )
+
+        let diamondText = ExcalidrawElement.makeText(
+            id: "txt-route",
+            text: "Route?",
+            x: 355,
+            y: 112,
+            strokeColor: "#e67700",
+            fontSize: 16,
+            textAlign: TextAlign.center.rawValue,
+            verticalAlign: VerticalAlign.middle.rawValue,
+            containerId: "diamond-route",
+            seed: 104
+        )
+
+        let ellipse = ExcalidrawElement.makeEllipse(
+            id: "ellipse-db",
+            x: 540,
+            y: 80,
+            width: 160,
+            height: 90,
+            strokeColor: "#2f9e44",
+            backgroundColor: "#ebfbee",
+            fillStyle: FillStyle.solid.rawValue,
+            strokeWidth: 2,
+            roughness: 1,
+            seed: 105
+        )
+
+        let dbText = ExcalidrawElement.makeText(
+            id: "txt-db",
+            text: "Database",
+            x: 575,
+            y: 112,
+            strokeColor: "#2f9e44",
+            fontSize: 16,
+            textAlign: TextAlign.center.rawValue,
+            verticalAlign: VerticalAlign.middle.rawValue,
+            containerId: "ellipse-db",
+            seed: 106
+        )
+
+        var arrow = ExcalidrawElement.makeArrow(
+            id: "arrow-1",
+            x: 246,
+            y: 125,
+            points: [[0, 0], [68, 0]],
+            strokeColor: "#495057",
+            strokeWidth: 2,
+            strokeStyle: StrokeStyle.dashed.rawValue,
+            startBinding: ElementBinding(elementId: "rect-api"),
+            endBinding: ElementBinding(elementId: "diamond-route"),
+            endArrowhead: ArrowheadType.arrow.rawValue,
+            seed: 107
+        )
+        arrow.boundElements = [BoundElement(id: "txt-arrow", type: "text")]
+
+        let arrowLabel = ExcalidrawElement.makeText(
+            id: "txt-arrow",
+            text: "HTTP/2",
+            x: 260,
+            y: 115,
+            strokeColor: "#495057",
+            fontSize: 13,
+            textAlign: TextAlign.center.rawValue,
+            verticalAlign: VerticalAlign.middle.rawValue,
+            containerId: "arrow-1",
+            seed: 108
+        )
+
+        let freedraw = ExcalidrawElement(
+            id: "ink-1",
+            type: .freedraw,
+            x: 80,
+            y: 230,
+            width: 240,
+            height: 45,
+            strokeColor: "#7950f2",
+            strokeWidth: 3,
+            roughness: 0,
+            opacity: 90,
+            seed: 109,
+            points: [[0, 10], [45, 0], [100, 35], [165, 8], [240, 28]],
+            pressures: [0.25, 0.65, 0.95, 0.70, 0.20],
+            simulatePressure: false
+        )
+
+        let frame = ExcalidrawElement.makeFrame(
+            id: "frame-main",
+            name: "Core Pipeline",
+            x: 30,
+            y: 45,
+            width: 700,
+            height: 260,
+            seed: 110
+        )
+
+        return ExcalidrawDocument(
+            elements: [frame, rect, boundText, diamond, diamondText, ellipse, dbText, arrow, arrowLabel, freedraw],
+            appState: ExcalidrawAppState(viewBackgroundColor: "#ffffff")
+        )
+    }
+
+    private func assertAllVerticesFinite(_ vertices: [CanvasVertex]) {
+        for v in vertices {
+            #expect(v.position.x.isFinite && v.position.y.isFinite)
+            #expect(v.color.x.isFinite && v.color.y.isFinite && v.color.z.isFinite && v.color.w.isFinite)
+            #expect(v.uv.x.isFinite && v.uv.y.isFinite)
+            #expect(v.edgeDistance.isFinite && v.halfWidth.isFinite)
+        }
+    }
+
+    private func assertFiniteBounds(
+        _ vertices: [CanvasVertex],
+        minX: Float,
+        maxX: Float,
+        minY: Float,
+        maxY: Float
+    ) {
+        assertAllVerticesFinite(vertices)
+        for v in vertices {
+            #expect(v.position.x >= minX)
+            #expect(v.position.x <= maxX)
+            #expect(v.position.y >= minY)
+            #expect(v.position.y <= maxY)
+        }
+    }
+
+    private func imageContainsNonBackgroundPixels(_ image: CGImage) -> Bool {
+        let w = image.width
+        let h = image.height
+        let bytesPerRow = w * 4
+        var buf = [UInt8](repeating: 255, count: bytesPerRow * h)
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &buf,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            return false
+        }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        var nonWhiteCount = 0
+        for i in stride(from: 0, to: buf.count, by: 4) {
+            if buf[i] < 245 || buf[i + 1] < 245 || buf[i + 2] < 245 {
+                nonWhiteCount += 1
+                if nonWhiteCount > 200 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func metalTextureContainsNonWhitePixels(_ texture: MTLTexture) -> Bool {
+        let w = texture.width
+        let h = texture.height
+        let bytesPerRow = w * 4
+        var buf = [UInt8](repeating: 255, count: bytesPerRow * h)
+        texture.getBytes(
+            &buf,
+            bytesPerRow: bytesPerRow,
+            from: MTLRegionMake2D(0, 0, w, h),
+            mipmapLevel: 0
+        )
+        var nonWhiteCount = 0
+        for i in stride(from: 0, to: buf.count, by: 4) {
+            // BGRA8Unorm
+            if buf[i] < 245 || buf[i + 1] < 245 || buf[i + 2] < 245 {
+                nonWhiteCount += 1
+                if nonWhiteCount > 200 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}

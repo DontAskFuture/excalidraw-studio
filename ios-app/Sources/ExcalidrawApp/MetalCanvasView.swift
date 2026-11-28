@@ -1,0 +1,1190 @@
+import CoreGraphics
+import ExcalidrawCore
+import ExcalidrawRenderer
+import Foundation
+import MetalKit
+import SwiftUI
+import simd
+
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
+
+// MARK: - Shared Canvas Interaction Controller (Cross-Platform)
+
+/// Coordinates pointer/Apple Pencil drag-to-create shapes, selection/move/resize/rotate handles,
+/// marquee box selection, arrow shape-binding, erasing, and hover preview for both UIKit (iOS/iPadOS)
+/// and AppKit (macOS).
+@MainActor
+final class CanvasInteractionController {
+    private enum Mode {
+        case idle
+        case panning(lastViewPoint: CGPoint)
+        case draggingSelection(lastScenePoint: CGPoint)
+        case resizing(elementID: String, handle: SelectionHandleKind, initialBounds: CGRect)
+        case rotating(elementID: String, center: CGPoint, startPointerAngle: Double, initialElementAngle: Double)
+        case creatingShape(tool: ToolType, startScenePoint: CGPoint, startBindingID: String?)
+        case marquee(startScenePoint: CGPoint)
+        case erasing
+        case drawingFreehand(points: [FreehandPoint])
+    }
+
+    unowned let sceneStore: SceneStore
+    weak var renderer: MetalCanvasRenderer?
+    var onRequestTextEdit: ((CGPoint, ExcalidrawElement?) -> Void)?
+    var onPencilDoubleTap: (() -> Void)?
+
+    private var mode: Mode = .idle
+    private var draftElement: ExcalidrawElement?
+    private var marqueeRect: CGRect?
+
+    init(sceneStore: SceneStore, renderer: MetalCanvasRenderer?) {
+        self.sceneStore = sceneStore
+        self.renderer = renderer
+    }
+
+    func syncRendererState(gridMode: CanvasGridMode) {
+        renderer?.gridMode = gridMode
+        renderer?.updateScene(
+            document: sceneStore.document,
+            camera: sceneStore.camera,
+            selectedIDs: sceneStore.selectedElementIDs,
+            draftElement: draftElement,
+            marqueeRect: marqueeRect
+        )
+    }
+
+    // MARK: Pointer / Pencil Lifecycle
+
+    func handlePointerDown(
+        viewPoint: CGPoint,
+        pressure: Double = 0.5,
+        timestamp: TimeInterval = 0,
+        additiveSelection: Bool = false
+    ) {
+        let camera = sceneStore.camera
+        let scenePoint = camera.screenToScene(viewPoint)
+        let tolerance = max(8.0 / max(camera.zoom, 0.2), 6.0)
+
+        switch sceneStore.activeTool {
+        case .hand:
+            mode = .panning(lastViewPoint: viewPoint)
+
+        case .select:
+            // 1. Check resize & rotation handles on active single selection first.
+            if sceneStore.selectedElementIDs.count == 1,
+               let selected = sceneStore.selectedElements.first,
+               let hitHandle = hitTestHandle(at: scenePoint, for: selected, zoom: Float(camera.zoom)) {
+                let box = ElementGeometry.boundingBox(of: selected)
+                sceneStore.beginInteractiveEdit()
+                if hitHandle == .rotation {
+                    let center = CGPoint(x: box.midX, y: box.midY)
+                    let startAngle = atan2(Double(scenePoint.y - center.y), Double(scenePoint.x - center.x))
+                    mode = .rotating(
+                        elementID: selected.id,
+                        center: center,
+                        startPointerAngle: startAngle,
+                        initialElementAngle: selected.angle
+                    )
+                } else {
+                    mode = .resizing(elementID: selected.id, handle: hitHandle, initialBounds: box)
+                }
+                return
+            }
+
+            // 2. Check element hit test.
+            if let hit = sceneStore.hitTest(at: scenePoint, tolerance: tolerance) {
+                if additiveSelection {
+                    sceneStore.selectElement(id: hit.id, additive: true)
+                } else if !sceneStore.selectedElementIDs.contains(hit.id) {
+                    sceneStore.selectElement(id: hit.id, additive: false)
+                }
+                sceneStore.beginInteractiveEdit()
+                mode = .draggingSelection(lastScenePoint: scenePoint)
+            } else {
+                if !additiveSelection {
+                    sceneStore.clearSelection()
+                }
+                marqueeRect = CGRect(origin: scenePoint, size: .zero)
+                mode = .marquee(startScenePoint: scenePoint)
+            }
+
+        case .rectangle, .diamond, .ellipse, .arrow, .line:
+            sceneStore.clearSelection()
+            let startBindingID: String?
+            if sceneStore.activeTool == .arrow {
+                let candidate = sceneStore.hitTest(at: scenePoint, tolerance: tolerance)
+                startBindingID = (candidate != nil && isBindableShape(candidate!)) ? candidate!.id : nil
+            } else {
+                startBindingID = nil
+            }
+            mode = .creatingShape(
+                tool: sceneStore.activeTool,
+                startScenePoint: scenePoint,
+                startBindingID: startBindingID
+            )
+            draftElement = makeDraftElement(
+                tool: sceneStore.activeTool,
+                from: scenePoint,
+                to: scenePoint,
+                startBindingID: startBindingID,
+                endBindingID: nil
+            )
+
+        case .text:
+            let hit = sceneStore.hitTest(at: scenePoint, tolerance: tolerance)
+            onRequestTextEdit?(scenePoint, hit)
+            mode = .idle
+
+        case .eraser:
+            sceneStore.beginInteractiveEdit()
+            mode = .erasing
+            eraseElementIfHit(at: scenePoint, tolerance: tolerance * 1.4)
+
+        case .freedraw:
+            // Used on macOS or when PencilKit overlay is not active.
+            let first = FreehandPoint(point: scenePoint, pressure: pressure, timestamp: timestamp)
+            mode = .drawingFreehand(points: [first])
+            draftElement = FreehandConverter.toElement(
+                points: [first],
+                strokeColor: sceneStore.activeStrokeColor,
+                strokeWidth: sceneStore.activeStrokeWidth,
+                opacity: sceneStore.activeOpacity,
+                epsilon: 0,
+                smoothPasses: 0,
+                simulatePressure: true
+            )
+        }
+
+        pushTransientStateToRenderer()
+    }
+
+    func handlePointerMoved(
+        viewPoint: CGPoint,
+        pressure: Double = 0.5,
+        timestamp: TimeInterval = 0
+    ) {
+        let camera = sceneStore.camera
+        let scenePoint = camera.screenToScene(viewPoint)
+        let tolerance = max(8.0 / max(camera.zoom, 0.2), 6.0)
+
+        switch mode {
+        case .idle:
+            break
+
+        case .panning(let lastViewPoint):
+            let delta = CGSize(
+                width: viewPoint.x - lastViewPoint.x,
+                height: viewPoint.y - lastViewPoint.y
+            )
+            sceneStore.camera.pan(screenDelta: delta)
+            mode = .panning(lastViewPoint: viewPoint)
+
+        case .draggingSelection(let lastScenePoint):
+            let dx = Double(scenePoint.x - lastScenePoint.x)
+            let dy = Double(scenePoint.y - lastScenePoint.y)
+            sceneStore.moveElements(
+                ids: sceneStore.selectedElementIDs,
+                dx: dx,
+                dy: dy,
+                recordHistory: false
+            )
+            mode = .draggingSelection(lastScenePoint: scenePoint)
+
+        case .resizing(let elementID, let handle, let initialBounds):
+            let resized = computeResizedRect(from: initialBounds, handle: handle, to: scenePoint)
+            sceneStore.resizeElement(id: elementID, newBounds: resized, recordHistory: false)
+
+        case .rotating(let elementID, let center, let startPointerAngle, let initialElementAngle):
+            let currentAngle = atan2(Double(scenePoint.y - center.y), Double(scenePoint.x - center.x))
+            let deltaAngle = currentAngle - startPointerAngle
+            sceneStore.mutateElement(id: elementID, recordHistory: false) { el in
+                el.angle = initialElementAngle + deltaAngle
+            }
+
+        case .creatingShape(let tool, let startScenePoint, let startBindingID):
+            let endBindingID: String?
+            if tool == .arrow {
+                let candidate = sceneStore.hitTest(at: scenePoint, tolerance: tolerance)
+                if let candidate, isBindableShape(candidate), candidate.id != startBindingID {
+                    endBindingID = candidate.id
+                } else {
+                    endBindingID = nil
+                }
+            } else {
+                endBindingID = nil
+            }
+            draftElement = makeDraftElement(
+                tool: tool,
+                from: startScenePoint,
+                to: scenePoint,
+                startBindingID: startBindingID,
+                endBindingID: endBindingID
+            )
+
+        case .marquee(let startScenePoint):
+            let rect = CGRect(
+                x: min(startScenePoint.x, scenePoint.x),
+                y: min(startScenePoint.y, scenePoint.y),
+                width: abs(scenePoint.x - startScenePoint.x),
+                height: abs(scenePoint.y - startScenePoint.y)
+            )
+            marqueeRect = rect
+            sceneStore.selectElements(in: rect)
+
+        case .erasing:
+            eraseElementIfHit(at: scenePoint, tolerance: tolerance * 1.4)
+
+        case .drawingFreehand(var points):
+            points.append(FreehandPoint(point: scenePoint, pressure: pressure, timestamp: timestamp))
+            mode = .drawingFreehand(points: points)
+            draftElement = FreehandConverter.toElement(
+                points: points,
+                strokeColor: sceneStore.activeStrokeColor,
+                strokeWidth: sceneStore.activeStrokeWidth,
+                opacity: sceneStore.activeOpacity,
+                epsilon: 0.4,
+                smoothPasses: 0,
+                simulatePressure: true
+            )
+        }
+
+        pushTransientStateToRenderer()
+    }
+
+    func handlePointerUp(viewPoint: CGPoint) {
+        let scenePoint = sceneStore.camera.screenToScene(viewPoint)
+
+        switch mode {
+        case .idle, .panning:
+            break
+
+        case .draggingSelection, .resizing, .rotating, .erasing:
+            sceneStore.endInteractiveEdit()
+
+        case .creatingShape(let tool, let startScenePoint, let startBindingID):
+            let dist = hypot(Double(scenePoint.x - startScenePoint.x), Double(scenePoint.y - startScenePoint.y))
+            if dist >= 3.0, let finalDraft = draftElement {
+                commitCreatedShape(finalDraft, startBindingID: startBindingID, endBindingID: finalDraft.endBinding?.elementId)
+            } else if tool == .rectangle || tool == .diamond || tool == .ellipse {
+                // Quick tap creates a neatly sized default shape centered on tap.
+                let quickRect = CGRect(x: startScenePoint.x - 60, y: startScenePoint.y - 36, width: 120, height: 72)
+                if let quick = makeDraftElement(
+                    tool: tool,
+                    from: quickRect.origin,
+                    to: CGPoint(x: quickRect.maxX, y: quickRect.maxY),
+                    startBindingID: nil,
+                    endBindingID: nil
+                ) {
+                    commitCreatedShape(quick, startBindingID: nil, endBindingID: nil)
+                }
+            }
+            draftElement = nil
+
+        case .marquee:
+            marqueeRect = nil
+
+        case .drawingFreehand(let points):
+            let epsilon = max(0.6, 1.2 / max(sceneStore.camera.zoom, 0.25))
+            if let finalStroke = FreehandConverter.toElement(
+                points: points,
+                strokeColor: sceneStore.activeStrokeColor,
+                strokeWidth: sceneStore.activeStrokeWidth,
+                opacity: sceneStore.activeOpacity,
+                epsilon: epsilon,
+                smoothPasses: 1,
+                simulatePressure: true
+            ) {
+                sceneStore.addElement(finalStroke, select: false)
+            }
+            draftElement = nil
+        }
+
+        mode = .idle
+        pushTransientStateToRenderer()
+    }
+
+    func handlePointerCancelled() {
+        switch mode {
+        case .draggingSelection, .resizing, .rotating, .erasing:
+            sceneStore.endInteractiveEdit()
+        default:
+            break
+        }
+        draftElement = nil
+        marqueeRect = nil
+        mode = .idle
+        pushTransientStateToRenderer()
+    }
+
+    func handleDoubleTap(viewPoint: CGPoint) {
+        let scenePoint = sceneStore.camera.screenToScene(viewPoint)
+        let tolerance = max(10.0 / max(sceneStore.camera.zoom, 0.2), 6.0)
+        let hit = sceneStore.hitTest(at: scenePoint, tolerance: tolerance)
+        onRequestTextEdit?(scenePoint, hit)
+    }
+
+    func handleHover(viewPoint: CGPoint?) {
+        guard let viewPoint else {
+            renderer?.hoverCursorScenePoint = nil
+            return
+        }
+        renderer?.hoverCursorScenePoint = sceneStore.camera.screenToScene(viewPoint)
+        switch sceneStore.activeTool {
+        case .eraser:
+            renderer?.hoverCursorRadius = 11.0
+        case .freedraw:
+            renderer?.hoverCursorRadius = Float(max(3.0, sceneStore.activeStrokeWidth * 1.5))
+        default:
+            renderer?.hoverCursorRadius = 5.5
+        }
+    }
+
+    // MARK: Private Geometry Helpers
+
+    private func pushTransientStateToRenderer() {
+        renderer?.updateScene(
+            document: sceneStore.document,
+            camera: sceneStore.camera,
+            selectedIDs: sceneStore.selectedElementIDs,
+            draftElement: draftElement,
+            marqueeRect: marqueeRect
+        )
+    }
+
+    private func isBindableShape(_ element: ExcalidrawElement) -> Bool {
+        element.type == .rectangle || element.type == .diamond || element.type == .ellipse
+    }
+
+    private func eraseElementIfHit(at scenePoint: CGPoint, tolerance: Double) {
+        if let hit = sceneStore.hitTest(at: scenePoint, tolerance: tolerance) {
+            sceneStore.deleteElements(ids: [hit.id], recordHistory: false)
+        }
+    }
+
+    private func commitCreatedShape(
+        _ element: ExcalidrawElement,
+        startBindingID: String?,
+        endBindingID: String?
+    ) {
+        sceneStore.beginInteractiveEdit()
+        sceneStore.addElement(element, select: true, recordHistory: false)
+
+        if element.type == .arrow {
+            if let sID = startBindingID {
+                sceneStore.mutateElement(id: sID, recordHistory: false) { shape in
+                    var bound = shape.boundElements ?? []
+                    if !bound.contains(where: { $0.id == element.id }) {
+                        bound.append(BoundElement(id: element.id, type: "arrow"))
+                        shape.boundElements = bound
+                    }
+                }
+            }
+            if let eID = endBindingID {
+                sceneStore.mutateElement(id: eID, recordHistory: false) { shape in
+                    var bound = shape.boundElements ?? []
+                    if !bound.contains(where: { $0.id == element.id }) {
+                        bound.append(BoundElement(id: element.id, type: "arrow"))
+                        shape.boundElements = bound
+                    }
+                }
+            }
+        }
+        sceneStore.endInteractiveEdit()
+    }
+
+    private func makeDraftElement(
+        tool: ToolType,
+        from start: CGPoint,
+        to end: CGPoint,
+        startBindingID: String?,
+        endBindingID: String?
+    ) -> ExcalidrawElement? {
+        let minX = min(Double(start.x), Double(end.x))
+        let minY = min(Double(start.y), Double(end.y))
+        let width = abs(Double(end.x - start.x))
+        let height = abs(Double(end.y - start.y))
+
+        let stroke = sceneStore.activeStrokeColor
+        let bg = sceneStore.activeBackgroundColor
+        let fill = sceneStore.activeFillStyle
+        let sw = sceneStore.activeStrokeWidth
+        let ss = sceneStore.activeStrokeStyle
+        let rough = sceneStore.activeRoughness
+        let opacity = sceneStore.activeOpacity
+
+        switch tool {
+        case .rectangle:
+            return ExcalidrawElement.makeRectangle(
+                x: minX,
+                y: minY,
+                width: max(width, 2.0),
+                height: max(height, 2.0),
+                strokeColor: stroke,
+                backgroundColor: bg,
+                fillStyle: fill,
+                strokeWidth: sw,
+                strokeStyle: ss,
+                roughness: rough,
+                opacity: opacity
+            )
+
+        case .diamond:
+            return ExcalidrawElement.makeDiamond(
+                x: minX,
+                y: minY,
+                width: max(width, 2.0),
+                height: max(height, 2.0),
+                strokeColor: stroke,
+                backgroundColor: bg,
+                fillStyle: fill,
+                strokeWidth: sw,
+                strokeStyle: ss,
+                roughness: rough,
+                opacity: opacity
+            )
+
+        case .ellipse:
+            return ExcalidrawElement.makeEllipse(
+                x: minX,
+                y: minY,
+                width: max(width, 2.0),
+                height: max(height, 2.0),
+                strokeColor: stroke,
+                backgroundColor: bg,
+                fillStyle: fill,
+                strokeWidth: sw,
+                strokeStyle: ss,
+                roughness: rough,
+                opacity: opacity
+            )
+
+        case .line:
+            return ExcalidrawElement.makeLine(
+                x: Double(start.x),
+                y: Double(start.y),
+                points: [[0, 0], [Double(end.x - start.x), Double(end.y - start.y)]],
+                strokeColor: stroke,
+                backgroundColor: bg,
+                strokeWidth: sw,
+                strokeStyle: ss,
+                roughness: rough,
+                opacity: opacity
+            )
+
+        case .arrow:
+            var anchorStart = start
+            var anchorEnd = end
+            let startShape = startBindingID.flatMap { sceneStore.document.element(withID: $0) }
+            let endShape = endBindingID.flatMap { sceneStore.document.element(withID: $0) }
+
+            if let sShape = startShape {
+                let target: CGPoint
+                if let eShape = endShape {
+                    let eBox = ElementGeometry.boundingBox(of: eShape)
+                    target = CGPoint(x: eBox.midX, y: eBox.midY)
+                } else {
+                    target = end
+                }
+                anchorStart = ElementGeometry.anchorPoint(for: sShape, toward: target, gap: 6.0)
+            }
+            if let eShape = endShape {
+                let target: CGPoint
+                if let sShape = startShape {
+                    let sBox = ElementGeometry.boundingBox(of: sShape)
+                    target = CGPoint(x: sBox.midX, y: sBox.midY)
+                } else {
+                    target = anchorStart
+                }
+                anchorEnd = ElementGeometry.anchorPoint(for: eShape, toward: target, gap: 6.0)
+            }
+
+            let startBind = startBindingID.map { ElementBinding(elementId: $0, focus: 0, gap: 6) }
+            let endBind = endBindingID.map { ElementBinding(elementId: $0, focus: 0, gap: 6) }
+
+            return ExcalidrawElement.makeArrow(
+                x: Double(anchorStart.x),
+                y: Double(anchorStart.y),
+                points: [[0, 0], [Double(anchorEnd.x - anchorStart.x), Double(anchorEnd.y - anchorStart.y)]],
+                strokeColor: stroke,
+                strokeWidth: sw,
+                strokeStyle: ss,
+                roughness: rough,
+                opacity: opacity,
+                startBinding: startBind,
+                endBinding: endBind
+            )
+
+        default:
+            return nil
+        }
+    }
+
+    private func hitTestHandle(
+        at scenePoint: CGPoint,
+        for element: ExcalidrawElement,
+        zoom: Float
+    ) -> SelectionHandleKind? {
+        let bounds = ElementGeometry.rotatedBoundingBox(of: element)
+        let handles = Tessellator.selectionHandlePositions(for: bounds, zoom: max(zoom, 0.1))
+        let hitRadius = Double(14.0 / max(zoom, 0.1))
+        let px = Double(scenePoint.x)
+        let py = Double(scenePoint.y)
+
+        for (kind, pos) in handles {
+            if hypot(px - Double(pos.x), py - Double(pos.y)) <= hitRadius {
+                return kind
+            }
+        }
+        return nil
+    }
+
+    private func computeResizedRect(
+        from original: CGRect,
+        handle: SelectionHandleKind,
+        to point: CGPoint
+    ) -> CGRect {
+        var minX = original.minX
+        var maxX = original.maxX
+        var minY = original.minY
+        var maxY = original.maxY
+
+        switch handle {
+        case .topLeft:
+            minX = point.x; minY = point.y
+        case .top:
+            minY = point.y
+        case .topRight:
+            maxX = point.x; minY = point.y
+        case .right:
+            maxX = point.x
+        case .bottomRight:
+            maxX = point.x; maxY = point.y
+        case .bottom:
+            maxY = point.y
+        case .bottomLeft:
+            minX = point.x; maxY = point.y
+        case .left:
+            minX = point.x
+        case .rotation:
+            return original
+        }
+
+        let x = min(minX, maxX)
+        let y = min(minY, maxY)
+        let w = max(abs(maxX - minX), 8.0)
+        let h = max(abs(maxY - minY), 8.0)
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+}
+
+// MARK: - iOS / iPadOS 120Hz ProMotion Metal View (UIKit)
+
+#if canImport(UIKit)
+
+/// Custom `MTKView` supporting 120Hz ProMotion rendering, direct Apple Pencil touch handling
+/// with finger palm rejection, `UIPencilInteraction` double-tap toggle, `UIHoverGestureRecognizer`
+/// hover cursor preview, pinch-to-zoom, two-finger pan, and double-tap text editing.
+final class InteractiveMetalUIView: MTKView, UIGestureRecognizerDelegate, UIPencilInteractionDelegate {
+    var interactionController: CanvasInteractionController?
+    var applePencilOnlyDrawing: Bool = true
+    var onViewportSizeChanged: ((CGSize) -> Void)?
+
+    private var activeDrawingTouch: UITouch?
+    private var activeFingerPanTouch: UITouch?
+    private var lastFingerPanPoint: CGPoint = .zero
+    private var lastReportedSize: CGSize = .zero
+
+    override init(frame frameRect: CGRect, device: MTLDevice?) {
+        super.init(frame: frameRect, device: device)
+        commonSetup()
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func commonSetup() {
+        isMultipleTouchEnabled = true
+        backgroundColor = .clear
+
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+        pinch.delegate = self
+        addGestureRecognizer(pinch)
+
+        let twoFingerPan = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerPan(_:)))
+        twoFingerPan.minimumNumberOfTouches = 2
+        twoFingerPan.maximumNumberOfTouches = 2
+        twoFingerPan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        twoFingerPan.delegate = self
+        addGestureRecognizer(twoFingerPan)
+
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        doubleTap.cancelsTouchesInView = false
+        doubleTap.delegate = self
+        addGestureRecognizer(doubleTap)
+
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+        addGestureRecognizer(hover)
+
+        let pencilInteraction = UIPencilInteraction()
+        pencilInteraction.delegate = self
+        addInteraction(pencilInteraction)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds.size != lastReportedSize && bounds.size.width > 0 && bounds.size.height > 0 {
+            lastReportedSize = bounds.size
+            onViewportSizeChanged?(bounds.size)
+        }
+    }
+
+    // MARK: Direct Touch & Apple Pencil Palm Rejection
+
+    private func shouldUseTouchForTool(_ touch: UITouch) -> Bool {
+        guard let tool = interactionController?.sceneStore.activeTool else { return false }
+        if touch.type == .pencil {
+            return true
+        }
+        if !applePencilOnlyDrawing {
+            return true
+        }
+        // When Apple Pencil palm rejection is enabled, fingers still operate Select & Hand tools,
+        // while drawing/erasing tools stay reserved for Apple Pencil (fingers gracefully pan).
+        return tool == .select || tool == .hand || tool == .text
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let controller = interactionController else { return }
+
+        // If two or more direct finger touches are down, let pinch/two-finger pan take over cleanly.
+        let totalActive = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled } ?? touches
+        if totalActive.count >= 2 && totalActive.allSatisfy({ $0.type != .pencil }) {
+            if activeDrawingTouch != nil {
+                activeDrawingTouch = nil
+                controller.handlePointerCancelled()
+            }
+            activeFingerPanTouch = nil
+            return
+        }
+
+        // Prioritize an incoming Apple Pencil touch over any palm/finger touch.
+        if let pencilTouch = touches.first(where: { $0.type == .pencil }) {
+            activeFingerPanTouch = nil
+            activeDrawingTouch = pencilTouch
+            let loc = pencilTouch.preciseLocation(in: self)
+            let pressure = normalizedPressure(for: pencilTouch)
+            controller.handlePointerDown(viewPoint: loc, pressure: pressure, timestamp: pencilTouch.timestamp)
+            return
+        }
+
+        guard activeDrawingTouch == nil, let touch = touches.first else { return }
+        let loc = touch.location(in: self)
+
+        if shouldUseTouchForTool(touch) {
+            activeDrawingTouch = touch
+            controller.handlePointerDown(viewPoint: loc, pressure: 0.5, timestamp: touch.timestamp)
+        } else {
+            // Palm rejection fallback: single finger pans the infinite canvas instead of scribbling.
+            activeFingerPanTouch = touch
+            lastFingerPanPoint = loc
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let controller = interactionController else { return }
+
+        if let drawingTouch = activeDrawingTouch, touches.contains(drawingTouch) {
+            let coalesced = event?.coalescedTouches(for: drawingTouch) ?? [drawingTouch]
+            for sample in coalesced {
+                let loc = sample.type == .pencil ? sample.preciseLocation(in: self) : sample.location(in: self)
+                let pressure = normalizedPressure(for: sample)
+                controller.handlePointerMoved(viewPoint: loc, pressure: pressure, timestamp: sample.timestamp)
+            }
+            return
+        }
+
+        if let panTouch = activeFingerPanTouch, touches.contains(panTouch) {
+            let loc = panTouch.location(in: self)
+            let delta = CGSize(width: loc.x - lastFingerPanPoint.x, height: loc.y - lastFingerPanPoint.y)
+            lastFingerPanPoint = loc
+            controller.sceneStore.camera.pan(screenDelta: delta)
+            controller.renderer?.camera = controller.sceneStore.camera
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let controller = interactionController else { return }
+
+        if let drawingTouch = activeDrawingTouch, touches.contains(drawingTouch) {
+            let loc = drawingTouch.type == .pencil
+                ? drawingTouch.preciseLocation(in: self)
+                : drawingTouch.location(in: self)
+            activeDrawingTouch = nil
+            controller.handlePointerUp(viewPoint: loc)
+            return
+        }
+
+        if let panTouch = activeFingerPanTouch, touches.contains(panTouch) {
+            activeFingerPanTouch = nil
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let drawingTouch = activeDrawingTouch, touches.contains(drawingTouch) {
+            activeDrawingTouch = nil
+            interactionController?.handlePointerCancelled()
+        }
+        if let panTouch = activeFingerPanTouch, touches.contains(panTouch) {
+            activeFingerPanTouch = nil
+        }
+    }
+
+    private func normalizedPressure(for touch: UITouch) -> Double {
+        guard touch.maximumPossibleForce > 0.001 else { return 0.5 }
+        return min(max(Double(touch.force / touch.maximumPossibleForce), 0.1), 1.0)
+    }
+
+    // MARK: Gestures & Apple Pencil Interactions
+
+    @objc private func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+        guard let controller = interactionController else { return }
+        if recognizer.state == .began || recognizer.state == .changed {
+            let anchor = recognizer.location(in: self)
+            let scale = Double(recognizer.scale)
+            if scale.isFinite && scale > 0.01 {
+                controller.sceneStore.camera.zoomAt(screenPoint: anchor, factor: scale)
+                controller.renderer?.camera = controller.sceneStore.camera
+            }
+            recognizer.scale = 1.0
+        }
+    }
+
+    @objc private func handleTwoFingerPan(_ recognizer: UIPanGestureRecognizer) {
+        guard let controller = interactionController else { return }
+        if recognizer.state == .changed {
+            let delta = recognizer.translation(in: self)
+            controller.sceneStore.camera.pan(screenDelta: CGSize(width: delta.x, height: delta.y))
+            controller.renderer?.camera = controller.sceneStore.camera
+            recognizer.setTranslation(.zero, in: self)
+        }
+    }
+
+    @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended else { return }
+        let loc = recognizer.location(in: self)
+        interactionController?.handleDoubleTap(viewPoint: loc)
+    }
+
+    @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
+        switch recognizer.state {
+        case .began, .changed:
+            interactionController?.handleHover(viewPoint: recognizer.location(in: self))
+        default:
+            interactionController?.handleHover(viewPoint: nil)
+        }
+    }
+
+    @objc func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+        interactionController?.onPencilDoubleTap?()
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+}
+
+/// Native 120Hz ProMotion Metal canvas (`UIViewRepresentable`) for iOS & iPadOS 17+.
+public struct MetalCanvasView: UIViewRepresentable {
+    @ObservedObject public var sceneStore: SceneStore
+    public var gridMode: CanvasGridMode
+    public var applePencilOnlyDrawing: Bool
+    public var onViewportSizeChanged: (CGSize) -> Void
+    public var onRequestTextEdit: (CGPoint, ExcalidrawElement?) -> Void
+    public var onPencilDoubleTap: () -> Void
+
+    public init(
+        sceneStore: SceneStore,
+        gridMode: CanvasGridMode = .dots,
+        applePencilOnlyDrawing: Bool = true,
+        onViewportSizeChanged: @escaping (CGSize) -> Void = { _ in },
+        onRequestTextEdit: @escaping (CGPoint, ExcalidrawElement?) -> Void = { _, _ in },
+        onPencilDoubleTap: @escaping () -> Void = {}
+    ) {
+        self.sceneStore = sceneStore
+        self.gridMode = gridMode
+        self.applePencilOnlyDrawing = applePencilOnlyDrawing
+        self.onViewportSizeChanged = onViewportSizeChanged
+        self.onRequestTextEdit = onRequestTextEdit
+        self.onPencilDoubleTap = onPencilDoubleTap
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(sceneStore: sceneStore)
+    }
+
+    public func makeUIView(context: Context) -> MTKView {
+        let view = InteractiveMetalUIView(frame: .zero, device: context.coordinator.renderer?.device)
+        if let renderer = context.coordinator.renderer {
+            renderer.configure(mtkView: view, preferredFramesPerSecond: 120)
+        }
+        view.interactionController = context.coordinator.interactionController
+        view.applePencilOnlyDrawing = applePencilOnlyDrawing
+        view.onViewportSizeChanged = onViewportSizeChanged
+        context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
+        context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
+        context.coordinator.interactionController.syncRendererState(gridMode: gridMode)
+        return view
+    }
+
+    public func updateUIView(_ uiView: MTKView, context: Context) {
+        if let interactive = uiView as? InteractiveMetalUIView {
+            interactive.applePencilOnlyDrawing = applePencilOnlyDrawing
+            interactive.onViewportSizeChanged = onViewportSizeChanged
+        }
+        context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
+        context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
+        context.coordinator.interactionController.syncRendererState(gridMode: gridMode)
+    }
+
+    @MainActor
+    public final class Coordinator {
+        let renderer: MetalCanvasRenderer?
+        let interactionController: CanvasInteractionController
+
+        init(sceneStore: SceneStore) {
+            let renderer = MetalCanvasRenderer()
+            self.renderer = renderer
+            self.interactionController = CanvasInteractionController(sceneStore: sceneStore, renderer: renderer)
+        }
+    }
+}
+
+// MARK: - macOS Metal Canvas Counterpart (AppKit)
+
+#elseif canImport(AppKit)
+
+final class InteractiveMetalNSView: MTKView {
+    var interactionController: CanvasInteractionController?
+    var onViewportSizeChanged: ((CGSize) -> Void)?
+
+    private var trackingAreaRef: NSTrackingArea?
+    private var lastReportedSize: CGSize = .zero
+    private var isMiddleMousePanning: Bool = false
+    private var lastMiddleMousePoint: CGPoint = .zero
+    private var spacebarPreviousTool: ToolType?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            restoreSpacebarToolIfNeeded()
+        }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        restoreSpacebarToolIfNeeded()
+        return super.resignFirstResponder()
+    }
+
+    override func layout() {
+        super.layout()
+        if bounds.size != lastReportedSize && bounds.size.width > 0 && bounds.size.height > 0 {
+            lastReportedSize = bounds.size
+            onViewportSizeChanged?(bounds.size)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.activeInKeyWindow, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    private func flippedPoint(from event: NSEvent) -> CGPoint {
+        let pt = convert(event.locationInWindow, from: nil)
+        return CGPoint(x: pt.x, y: bounds.height - pt.y)
+    }
+
+    private func isEditingTextResponder() -> Bool {
+        guard let responder = window?.firstResponder else { return false }
+        return responder is NSText || responder is NSTextView || responder is NSTextField
+    }
+
+    private func restoreSpacebarToolIfNeeded() {
+        guard let previous = spacebarPreviousTool else { return }
+        spacebarPreviousTool = nil
+        interactionController?.sceneStore.activeTool = previous
+        NSCursor.arrow.set()
+    }
+
+    private func selectTool(_ tool: ToolType) {
+        guard let controller = interactionController else { return }
+        controller.sceneStore.activeTool = tool
+        if tool != .select {
+            controller.sceneStore.clearSelection()
+        }
+        controller.renderer?.selectedIDs = controller.sceneStore.selectedElementIDs
+    }
+
+    override func selectAll(_ sender: Any?) {
+        guard let controller = interactionController else { return }
+        controller.sceneStore.selectAll()
+        controller.renderer?.selectedIDs = controller.sceneStore.selectedElementIDs
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        let loc = flippedPoint(from: event)
+        if event.clickCount == 2 {
+            interactionController?.handleDoubleTap(viewPoint: loc)
+            return
+        }
+        let additive = event.modifierFlags.contains(.shift)
+        interactionController?.handlePointerDown(
+            viewPoint: loc,
+            pressure: Double(max(event.pressure, 0.5)),
+            timestamp: event.timestamp,
+            additiveSelection: additive
+        )
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let loc = flippedPoint(from: event)
+        interactionController?.handlePointerMoved(
+            viewPoint: loc,
+            pressure: Double(max(event.pressure, 0.5)),
+            timestamp: event.timestamp
+        )
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let loc = flippedPoint(from: event)
+        interactionController?.handlePointerUp(viewPoint: loc)
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        guard event.buttonNumber == 2 else {
+            super.otherMouseDown(with: event)
+            return
+        }
+        window?.makeFirstResponder(self)
+        isMiddleMousePanning = true
+        lastMiddleMousePoint = flippedPoint(from: event)
+        NSCursor.closedHand.push()
+    }
+
+    override func otherMouseDragged(with event: NSEvent) {
+        guard isMiddleMousePanning, let controller = interactionController else {
+            super.otherMouseDragged(with: event)
+            return
+        }
+        let loc = flippedPoint(from: event)
+        let delta = CGSize(
+            width: loc.x - lastMiddleMousePoint.x,
+            height: loc.y - lastMiddleMousePoint.y
+        )
+        lastMiddleMousePoint = loc
+        controller.sceneStore.camera.pan(screenDelta: delta)
+        controller.renderer?.camera = controller.sceneStore.camera
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        guard isMiddleMousePanning, event.buttonNumber == 2 else {
+            super.otherMouseUp(with: event)
+            return
+        }
+        isMiddleMousePanning = false
+        NSCursor.pop()
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        interactionController?.handleHover(viewPoint: flippedPoint(from: event))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        interactionController?.handleHover(viewPoint: nil)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard let controller = interactionController else { return }
+        let scale: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 14.0
+        let deltaX = event.scrollingDeltaX * scale
+        let deltaY = event.scrollingDeltaY * scale
+
+        if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.option) {
+            let factor = exp(Double(deltaY) * 0.01)
+            controller.sceneStore.camera.zoomAt(screenPoint: flippedPoint(from: event), factor: factor)
+        } else {
+            controller.sceneStore.camera.pan(
+                screenDelta: CGSize(width: deltaX, height: deltaY)
+            )
+        }
+        controller.renderer?.camera = controller.sceneStore.camera
+    }
+
+    override func magnify(with event: NSEvent) {
+        guard let controller = interactionController else { return }
+        let factor = max(0.1, 1.0 + Double(event.magnification))
+        controller.sceneStore.camera.zoomAt(screenPoint: flippedPoint(from: event), factor: factor)
+        controller.renderer?.camera = controller.sceneStore.camera
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard let controller = interactionController, !isEditingTextResponder() else {
+            super.keyDown(with: event)
+            return
+        }
+
+        // Let system / menu shortcuts handle Command, Control, or Option chords.
+        let blockingModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
+        if !event.modifierFlags.intersection(blockingModifiers).isEmpty {
+            super.keyDown(with: event)
+            return
+        }
+
+        // Spacebar-hold temporary hand-pan (ignoring autorepeat).
+        if event.keyCode == 49 || event.charactersIgnoringModifiers == " " {
+            if !event.isARepeat && spacebarPreviousTool == nil {
+                spacebarPreviousTool = controller.sceneStore.activeTool
+                controller.sceneStore.activeTool = .hand
+                NSCursor.openHand.set()
+            }
+            return
+        }
+
+        // Escape clears selection, cancels any active interaction, and returns to Select tool.
+        if event.keyCode == 53 {
+            controller.handlePointerCancelled()
+            controller.sceneStore.clearSelection()
+            controller.sceneStore.activeTool = .select
+            controller.renderer?.selectedIDs = []
+            return
+        }
+
+        // Backspace (51) / Forward Delete (117) deletes selected elements.
+        if event.keyCode == 51 || event.keyCode == 117 {
+            if !controller.sceneStore.selectedElementIDs.isEmpty {
+                controller.sceneStore.deleteElements(ids: controller.sceneStore.selectedElementIDs)
+                controller.renderer?.updateScene(
+                    document: controller.sceneStore.document,
+                    camera: controller.sceneStore.camera,
+                    selectedIDs: controller.sceneStore.selectedElementIDs
+                )
+            }
+            return
+        }
+
+        guard let key = event.charactersIgnoringModifiers?.lowercased(), key.count == 1 else {
+            super.keyDown(with: event)
+            return
+        }
+
+        switch key {
+        case "1", "v": selectTool(.select)
+        case "h": selectTool(.hand)
+        case "2", "r": selectTool(.rectangle)
+        case "3", "d": selectTool(.diamond)
+        case "4", "o": selectTool(.ellipse)
+        case "5", "a": selectTool(.arrow)
+        case "6", "l": selectTool(.line)
+        case "7", "p": selectTool(.freedraw)
+        case "8", "t": selectTool(.text)
+        case "0", "e": selectTool(.eraser)
+        default:
+            super.keyDown(with: event)
+        }
+    }
+
+    override func keyUp(with event: NSEvent) {
+        if (event.keyCode == 49 || event.charactersIgnoringModifiers == " ") && spacebarPreviousTool != nil {
+            restoreSpacebarToolIfNeeded()
+            return
+        }
+        super.keyUp(with: event)
+    }
+}
+
+/// Clean macOS `NSViewRepresentable` `MTKView` wrapper sharing `MetalCanvasRenderer` and
+/// `CanvasInteractionController` so `swift build` validates full renderer integration on macOS too.
+public struct MetalCanvasView: NSViewRepresentable {
+    @ObservedObject public var sceneStore: SceneStore
+    public var gridMode: CanvasGridMode
+    public var applePencilOnlyDrawing: Bool
+    public var onViewportSizeChanged: (CGSize) -> Void
+    public var onRequestTextEdit: (CGPoint, ExcalidrawElement?) -> Void
+    public var onPencilDoubleTap: () -> Void
+
+    public init(
+        sceneStore: SceneStore,
+        gridMode: CanvasGridMode = .dots,
+        applePencilOnlyDrawing: Bool = true,
+        onViewportSizeChanged: @escaping (CGSize) -> Void = { _ in },
+        onRequestTextEdit: @escaping (CGPoint, ExcalidrawElement?) -> Void = { _, _ in },
+        onPencilDoubleTap: @escaping () -> Void = {}
+    ) {
+        self.sceneStore = sceneStore
+        self.gridMode = gridMode
+        self.applePencilOnlyDrawing = applePencilOnlyDrawing
+        self.onViewportSizeChanged = onViewportSizeChanged
+        self.onRequestTextEdit = onRequestTextEdit
+        self.onPencilDoubleTap = onPencilDoubleTap
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(sceneStore: sceneStore)
+    }
+
+    public func makeNSView(context: Context) -> MTKView {
+        let view = InteractiveMetalNSView(frame: .zero, device: context.coordinator.renderer?.device)
+        if let renderer = context.coordinator.renderer {
+            renderer.configure(mtkView: view, preferredFramesPerSecond: 120)
+        }
+        view.interactionController = context.coordinator.interactionController
+        view.onViewportSizeChanged = onViewportSizeChanged
+        context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
+        context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
+        context.coordinator.interactionController.syncRendererState(gridMode: gridMode)
+        return view
+    }
+
+    public func updateNSView(_ nsView: MTKView, context: Context) {
+        if let interactive = nsView as? InteractiveMetalNSView {
+            interactive.onViewportSizeChanged = onViewportSizeChanged
+        }
+        context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
+        context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
+        context.coordinator.interactionController.syncRendererState(gridMode: gridMode)
+    }
+
+    @MainActor
+    public final class Coordinator {
+        let renderer: MetalCanvasRenderer?
+        let interactionController: CanvasInteractionController
+
+        init(sceneStore: SceneStore) {
+            let renderer = MetalCanvasRenderer()
+            self.renderer = renderer
+            self.interactionController = CanvasInteractionController(sceneStore: sceneStore, renderer: renderer)
+        }
+    }
+}
+#endif

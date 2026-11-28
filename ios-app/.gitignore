@@ -1,0 +1,13 @@
+# SwiftPM & build artifacts
+.build/
+.swiftpm/
+build/
+DerivedData/
+
+# Generated Xcode project (recreate via `xcodegen generate`)
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+
+# macOS Finder metadata
+.DS_Store
