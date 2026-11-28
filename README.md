@@ -48,6 +48,48 @@ Supported environment variables:
 
 ---
 
+## Native macOS & iOS/iPadOS App (SwiftUI + 120Hz Metal)
+
+Excalidraw Studio also ships a 100% native **macOS 14+ (Apple Silicon)** desktop app and **iOS/iPadOS 17+** universal app in [`ios-app/`](ios-app) built with **SwiftUI**, a **120Hz Metal GPU renderer**, and **PencilKit** on iPadOS — reading and writing the exact same `.excalidraw`, `.mmd`, and `.puml` project layout.
+
+### Download Prebuilt macOS App (Apple Silicon)
+1. Download **`ExcalidrawStudio-macOS-arm64.zip`** from the [Latest GitHub Release](https://github.com/DontAskFuture/excalidraw-studio/releases/latest) and unzip it.
+2. Move **`ExcalidrawStudio.app`** into `/Applications` (or keep it anywhere you like).
+3. Because the prebuilt app is ad-hoc signed (not Apple-notarized), clear macOS Gatekeeper quarantine on first launch (or right-click → **Open**):
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/ExcalidrawStudio.app
+   open /Applications/ExcalidrawStudio.app
+   ```
+
+### Or Build the macOS `.app` from Source (No Xcode Required)
+Only Apple's free Swift Command Line Tools (`swift 5.9+`, macOS 14+) are required:
+```bash
+cd ios-app
+./scripts/bundle-app.sh             # builds signed build/ExcalidrawStudio.app
+open build/ExcalidrawStudio.app
+
+# Optional: build and install straight into /Applications
+./scripts/bundle-app.sh --install
+```
+For iPadOS / iOS builds (requires full Xcode 15.4+ and `xcodegen`), see [`ios-app/README.md`](ios-app/README.md).
+
+### How to Use the Native App
+- **Projects & Scenes Sidebar**: Create, rename, or delete projects and scenes; drag and drop a scene onto another project header (or right-click → **Move to Project**) to reorganize.
+- **Two Workspace Modes** (open **Settings `⚙`** in the top-right toolbar):
+  - **Local / iCloud Drive (Default, Offline)**: Atomically saves `.excalidraw`, `.mmd`, `.puml`, and image assets locally on disk. Click **Reveal Workspace in Finder** to open your local folder directly.
+  - **Remote Mac Server (Live MCP + SSE Sync)**: Start `./start-studio.sh` on your Mac, switch Workspace Mode to **Remote Mac Server**, click **Use Localhost (`http://127.0.0.1:3001`)** (or enter your Mac's LAN/Tailscale URL from iPad), click **Test Connection**, then **Apply & Connect**. Changes from AI agents via MCP or browser tabs stream live into the native canvas via SSE (`Live synced`) while preserving your viewport.
+- **Canvas Navigation & Shortcuts**:
+  - **Pan**: Two-finger trackpad scroll, mouse wheel scroll, **middle-mouse drag**, or hold **Spacebar + drag**.
+  - **Zoom**: Trackpad pinch-to-zoom, **`⌘`/`⌥` + scroll wheel**, or `⌘+` / `⌘-` / `⌘0` (100%) / `⌘1` (Fit to Content).
+  - **Tools**: `1`/`V` Select · `H` Hand · `2`/`R` Rectangle · `3`/`D` Diamond · `4`/`O` Ellipse · `5`/`A` Arrow (auto-binds to shape edges) · `6`/`L` Line · `7`/`P` Freedraw · `8`/`T` Text · `0`/`E` Eraser.
+  - **Editing**: Double-click any shape or empty canvas to edit inline text; `⌘Z` / `⇧⌘Z` Undo/Redo; `⌘A` Select All; `⌘D` Duplicate; `Delete` remove selected; `Esc` clear selection; `⌘N` New Scene.
+- **Style Inspector, Two-Way Code & Export**:
+  - Toggle the **Style Inspector** (sliders icon) to change stroke/fill colors, fill style (solid/hachure/cross-hatch), stroke width/dash, roughness, opacity, and font size.
+  - Click **`</>` (Diagram Code)** to edit **Mermaid** or **PlantUML** offline in native Swift and sync Canvas ↔ Code live.
+  - Click **Export (share icon)** or **File → Export Scene** to save as `.excalidraw`, high-DPI `.png`, `.svg`, `.mmd`, or `.puml`.
+
+---
+
 ## MCP (Model Context Protocol) Support
 
 Excalidraw Studio includes native **MCP (`2025-03-26` / `2024-11-05`)** support directly inside the Rust server binary with **both transports**:
@@ -113,11 +155,16 @@ For stdio MCP clients (Claude Desktop, Cursor, Antigravity, Claude Code, etc.), 
 ## Running Tests
 
 ```bash
+# Web UI (Vitest) + Rust server / MCP (cargo test)
 npm run studio:test
+
+# Native Swift macOS/iOS engine, Metal renderer & sync tests
+cd ios-app && swift test
 ```
 This runs:
 - Frontend bidirectional Mermaid / PlantUML sync tests (`studio-ui/src/__tests__/diagramSync.test.ts` via Vitest)
 - Rust backend unit & integration tests (`rust-server` via `cargo test`)
+- Native Swift package tests (`ExcalidrawCore`, `ExcalidrawRenderer` Metal GPU & snapshot tests, and `ExcalidrawSync` local/SSE/Mermaid/PlantUML tests)
 
 ## License
 

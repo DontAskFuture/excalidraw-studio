@@ -16,9 +16,18 @@ A 100% native **macOS 14+** desktop `.app` and **iOS 17+ / iPadOS 17+** universa
 
 ## Native macOS Desktop App (No Xcode Required)
 
-Build and launch a signed standalone macOS `.app` bundle directly with Swift Command Line Tools (`Swift 5.9+`, macOS 14+):
+### Download Prebuilt `.app` (Apple Silicon, macOS 14+)
 
-### Build & Launch
+1. Download **`ExcalidrawStudio-macOS-arm64.zip`** from the [Latest GitHub Release](https://github.com/DontAskFuture/excalidraw-studio/releases/latest) and unzip it.
+2. Move **`ExcalidrawStudio.app`** to `/Applications` (optional) and clear Gatekeeper quarantine on first launch (ad-hoc signed, not notarized):
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/ExcalidrawStudio.app
+   open /Applications/ExcalidrawStudio.app
+   ```
+
+### Build & Launch from Source
+
+Build and launch a signed standalone macOS `.app` bundle directly with Swift Command Line Tools (`Swift 5.9+`, macOS 14+):
 
 ```bash
 cd ios-app
