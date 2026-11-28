@@ -84,6 +84,10 @@ pub struct CreateSceneReq {
     pub app_state: Value,
     #[serde(default)]
     pub files: Map<String, Value>,
+    #[serde(default)]
+    pub mermaid: Option<String>,
+    #[serde(default)]
+    pub plantuml: Option<String>,
 }
 
 fn default_empty_array() -> Value {
@@ -150,6 +154,17 @@ pub struct SaveSceneResp {
     pub ok: bool,
     pub updated_at: u64,
     pub saved_path: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UpdateSceneElementsResp {
+    pub ok: bool,
+    pub updated_at: u64,
+    pub saved_path: String,
+    pub active_element_count: usize,
+    pub added_ids: Vec<String>,
+    pub updated_ids: Vec<String>,
+    pub deleted_ids: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]

@@ -20,6 +20,7 @@ npm run studio:start
 On first run (or whenever assets/binary are missing), `start-studio.sh` installs JS dependencies if needed, bundles [`studio-ui/`](studio-ui) into `rust-server/dist`, compiles [`rust-server/`](rust-server) in `--release` mode, and starts the app at:
 
 - **App URL:** `http://127.0.0.1:3001`
+- **MCP Streamable HTTP endpoint:** `http://127.0.0.1:3001/mcp`
 - **Default local data folder:** `./rust-server/data`
 
 ### 2. Custom port / host / save folder
@@ -43,6 +44,49 @@ Supported environment variables:
 - `PORT` (default: `3001`)
 - `EXCALIDRAW_DATA_DIR` (default: `./rust-server/data`)
 - `EXCALIDRAW_DIST_DIR` (default: `./rust-server/dist`)
+- `EXCALIDRAW_BASE_URL` (optional Studio URL returned by MCP tools; defaults to `http://${HOST}:${PORT}`)
+
+---
+
+## MCP (Model Context Protocol) Support
+
+Excalidraw Studio includes native **MCP (`2025-03-26` / `2024-11-05`)** support directly inside the Rust server binary with **both transports**:
+
+### Option A: Streamable HTTP (`http://127.0.0.1:3001/mcp`)
+When Excalidraw Studio is running (`./start-studio.sh`), point any Streamable HTTP MCP client at:
+```json
+{
+  "mcpServers": {
+    "excalidraw-studio": {
+      "url": "http://127.0.0.1:3001/mcp"
+    }
+  }
+}
+```
+
+### Option B: Stdio (`--mcp`)
+For stdio MCP clients (Claude Desktop, Cursor, Antigravity, Claude Code, etc.), launch the prebuilt binary (or `./start-studio.sh --mcp`):
+```json
+{
+  "mcpServers": {
+    "excalidraw-studio": {
+      "command": "/path/to/excalidraw/rust-server/target/release/excalidraw-rust-server",
+      "args": ["--mcp", "--data-dir", "/path/to/excalidraw/rust-server/data"]
+    }
+  }
+}
+```
+
+### Exposed MCP Capabilities
+- **High-Level Drawing Tools (Native Excalidraw Auto-Layout):**
+  - `draw_diagram`: Declarative diagram builder (`nodes`, `edges`, `direction: LR|TB`, `mode: replace|append`, `title`, color presets) with layered auto-layout, bound labels & arrows, overlap checks, and automatic `.mmd`/`.puml` sync.
+  - `add_shape`: Adds a labeled `rectangle`, `ellipse`, `diamond`, `text`, or `frame` with auto-placement and bound text.
+  - `connect_shapes`: Binds an arrow (with optional label/style) between any two existing element IDs from exact shape borders.
+  - `export_scene_svg`: Renders any scene directly to standalone SVG (also served at `GET /api/projects/:project/scenes/:scene/preview.svg`) with overlap diagnostics.
+- **Project, Scene & Code Tools:** `list_projects`, `create_project`, `rename_project`, `delete_project`, `create_scene` (supports initial `mermaid` / `plantuml` or `elements`), `get_scene`, `save_scene`, `update_scene_elements`, `get_scene_code`, `save_scene_code`, `rename_or_move_scene`, `delete_scene`, and `get_storage_config`.
+- **Live Browser Updates (SSE):** `GET /api/events` pushes MCP mutations (both HTTP `/mcp` and standalone stdio `--mcp`) live to open Studio browser tabs without reloading.
+- **Resources & Templates:** `excalidraw://projects`, `excalidraw://projects/{project}/scenes/{scene}`, `.../mermaid`, and `.../plantuml`.
+- **Prompts:** `create_architecture_diagram` and `summarize_diagram`.
 
 ---
 

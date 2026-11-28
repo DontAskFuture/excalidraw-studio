@@ -8,10 +8,15 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 
+use crate::diagram::{
+    build_diagram, build_labeled_shape, connect_existing_shapes, merge_app_state_map,
+    render_scene_svg, AddShapeReq, AddedShapeResult, BuiltDiagram, ConnectShapesReq,
+    ConnectedShapesResult, DrawDiagramReq, SvgExportResult,
+};
 use crate::models::{
     now_epoch_secs, AppError, CreateSceneReq, ProjectFile, SaveSceneCodeReq, SaveSceneCodeResp,
     SceneCodeResponse, SceneMeta, SceneSavePayload, StorageConfigFile, StorageConfigResponse,
-    UpdateSceneMetaReq, UpdateSceneMetaResp, UpdateStorageConfigReq,
+    UpdateSceneElementsResp, UpdateSceneMetaReq, UpdateSceneMetaResp, UpdateStorageConfigReq,
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -327,6 +332,10 @@ impl Storage {
             json!({ "viewBackgroundColor": "#ffffff" })
         };
 
+        let elements_empty = elements
+            .as_array()
+            .map(|arr| arr.is_empty())
+            .unwrap_or(true);
         let doc = json!({
             "type": "excalidraw",
             "version": 2,
@@ -335,7 +344,21 @@ impl Storage {
             "appState": app_state,
             "files": Value::Object(req.files),
         });
-        atomic_write_json(&self.scene_path(project_slug, &scene_slug), &doc, false)?;
+        let scene_file = self.scene_path(project_slug, &scene_slug);
+        atomic_write_json(&scene_file, &doc, false)?;
+
+        let mut wrote_code = false;
+        if let Some(mmd) = req.mermaid.as_deref() {
+            atomic_write_bytes(&self.mermaid_path(project_slug, &scene_slug), mmd.as_bytes(), false)?;
+            wrote_code = true;
+        }
+        if let Some(puml) = req.plantuml.as_deref() {
+            atomic_write_bytes(&self.plantuml_path(project_slug, &scene_slug), puml.as_bytes(), false)?;
+            wrote_code = true;
+        }
+        if wrote_code && elements_empty {
+            backdate_scene_for_code_sync(&scene_file);
+        }
 
         let now = now_epoch_secs();
         let meta = SceneMeta {
@@ -743,11 +766,17 @@ impl Storage {
 
         let mmd_path = self.mermaid_path(project_slug, scene_slug);
         let puml_path = self.plantuml_path(project_slug, scene_slug);
+        let mut wrote_code = false;
         if let Some(mmd) = req.mermaid {
             atomic_write_bytes(&mmd_path, mmd.as_bytes(), false)?;
+            wrote_code = true;
         }
         if let Some(puml) = req.plantuml {
             atomic_write_bytes(&puml_path, puml.as_bytes(), false)?;
+            wrote_code = true;
+        }
+        if wrote_code {
+            backdate_scene_for_code_sync(&self.scene_path(project_slug, scene_slug));
         }
 
         Ok(SaveSceneCodeResp {
@@ -755,6 +784,374 @@ impl Storage {
             mmd_path: mmd_path.to_string_lossy().into_owned(),
             puml_path: puml_path.to_string_lossy().into_owned(),
         })
+    }
+
+    pub async fn update_scene_elements(
+        &self,
+        project_slug: &str,
+        scene_slug: &str,
+        add_elements: Vec<Value>,
+        update_elements: Vec<Value>,
+        delete_element_ids: Vec<String>,
+        app_state_patch: Option<Map<String, Value>>,
+    ) -> Result<UpdateSceneElementsResp, AppError> {
+        validate_slug(project_slug, "project")?;
+        validate_slug(scene_slug, "scene")?;
+        let _guard = self.lock.lock().await;
+
+        let mut project = self.read_project_unlocked(project_slug)?;
+        let meta = project
+            .scenes
+            .iter_mut()
+            .find(|s| s.slug == scene_slug)
+            .ok_or_else(|| {
+                AppError::NotFound(format!(
+                    "Scene '{scene_slug}' not found in '{project_slug}'"
+                ))
+            })?;
+
+        let path = self.scene_path(project_slug, scene_slug);
+        if !path.exists() {
+            return Err(AppError::NotFound(format!(
+                "Scene file missing for '{project_slug}/{scene_slug}'"
+            )));
+        }
+
+        let bytes = fs::read(&path)?;
+        let mut doc: Value = serde_json::from_slice(&bytes)?;
+        let now = now_epoch_secs();
+        let now_ms = now.saturating_mul(1000);
+
+        let obj = doc
+            .as_object_mut()
+            .ok_or_else(|| AppError::Internal("Scene document is not a JSON object".to_string()))?;
+
+        if let Some(patch) = app_state_patch {
+            let state_val = obj
+                .entry("appState".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !state_val.is_object() {
+                *state_val = Value::Object(Map::new());
+            }
+            if let Some(state_map) = state_val.as_object_mut() {
+                for (k, v) in patch {
+                    state_map.insert(k, v);
+                }
+            }
+        }
+
+        let elements_val = obj
+            .entry("elements".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if !elements_val.is_array() {
+            *elements_val = Value::Array(Vec::new());
+        }
+        let elements = elements_val.as_array_mut().unwrap();
+
+        let mut deleted_ids = Vec::new();
+        let delete_set: HashSet<String> = delete_element_ids.into_iter().collect();
+        if !delete_set.is_empty() {
+            for el in elements.iter_mut() {
+                if let Some(id) = el.get("id").and_then(|v| v.as_str()).map(str::to_string) {
+                    if delete_set.contains(&id) {
+                        if let Some(map) = el.as_object_mut() {
+                            map.insert("isDeleted".to_string(), Value::Bool(true));
+                            let next_ver = map
+                                .get("version")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(1)
+                                .saturating_add(1);
+                            map.insert("version".to_string(), json!(next_ver));
+                            map.insert("updated".to_string(), json!(now_ms));
+                            deleted_ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut updated_ids = Vec::new();
+        for patch_val in update_elements {
+            let patch_map = patch_val.as_object().ok_or_else(|| {
+                AppError::BadRequest("Each item in `update_elements` must be an object".to_string())
+            })?;
+            let target_id = patch_map
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AppError::BadRequest(
+                        "Each item in `update_elements` must include a non-empty `id`".to_string(),
+                    )
+                })?
+                .to_string();
+
+            let found = elements.iter_mut().find(|el| {
+                el.get("id").and_then(|v| v.as_str()) == Some(target_id.as_str())
+            });
+            let Some(existing) = found.and_then(|v| v.as_object_mut()) else {
+                return Err(AppError::NotFound(format!(
+                    "Element '{target_id}' not found in '{project_slug}/{scene_slug}'"
+                )));
+            };
+            for (k, v) in patch_map {
+                if k != "id" {
+                    existing.insert(k.clone(), v.clone());
+                }
+            }
+            let next_ver = existing
+                .get("version")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .saturating_add(1);
+            existing.insert("version".to_string(), json!(next_ver));
+            existing.insert("updated".to_string(), json!(now_ms));
+            updated_ids.push(target_id);
+        }
+
+        let mut added_ids = Vec::new();
+        for raw_el in add_elements {
+            let normalized = normalize_added_element(raw_el, now_ms)?;
+            if let Some(id) = normalized.get("id").and_then(|v| v.as_str()) {
+                added_ids.push(id.to_string());
+            }
+            elements.push(normalized);
+        }
+
+        let active_element_count = elements
+            .iter()
+            .filter(|el| !el.get("isDeleted").and_then(|v| v.as_bool()).unwrap_or(false))
+            .count();
+
+        atomic_write_json(&path, &doc, false)?;
+        meta.updated_at = now;
+        project.updated_at = now;
+        atomic_write_json(&self.project_meta_path(project_slug), &project, false)?;
+
+        Ok(UpdateSceneElementsResp {
+            ok: true,
+            updated_at: now,
+            saved_path: path.to_string_lossy().into_owned(),
+            active_element_count,
+            added_ids,
+            updated_ids,
+            deleted_ids,
+        })
+    }
+
+    pub async fn draw_diagram(
+        &self,
+        project_slug: &str,
+        scene_slug: &str,
+        req: DrawDiagramReq,
+    ) -> Result<(BuiltDiagram, u64, usize, Vec<crate::diagram::OverlapWarning>), AppError> {
+        validate_slug(project_slug, "project")?;
+        validate_slug(scene_slug, "scene")?;
+        let _guard = self.lock.lock().await;
+
+        let mut project = self.read_project_unlocked(project_slug)?;
+        let meta = project
+            .scenes
+            .iter_mut()
+            .find(|s| s.slug == scene_slug)
+            .ok_or_else(|| {
+                AppError::NotFound(format!(
+                    "Scene '{scene_slug}' not found in '{project_slug}'"
+                ))
+            })?;
+
+        let path = self.scene_path(project_slug, scene_slug);
+        if !path.exists() {
+            return Err(AppError::NotFound(format!(
+                "Scene file missing for '{project_slug}/{scene_slug}'"
+            )));
+        }
+
+        let bytes = fs::read(&path)?;
+        let mut doc: Value = serde_json::from_slice(&bytes)?;
+        let existing_elements = doc
+            .get("elements")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let now = now_epoch_secs();
+        let now_ms = now.saturating_mul(1000);
+        let built = build_diagram(req, &existing_elements, now_ms)?;
+
+        let existing_app_state = doc
+            .get("appState")
+            .cloned()
+            .unwrap_or_else(|| json!({ "viewBackgroundColor": "#ffffff" }));
+        let app_state = merge_app_state_map(existing_app_state, None);
+        let files = doc
+            .get("files")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+
+        doc = json!({
+            "type": "excalidraw",
+            "version": 2,
+            "source": "http://localhost:3001",
+            "elements": Value::Array(built.elements.clone()),
+            "appState": app_state,
+            "files": files,
+        });
+        atomic_write_json(&path, &doc, false)?;
+
+        if let Some(ref mmd) = built.mermaid {
+            atomic_write_bytes(
+                &self.mermaid_path(project_slug, scene_slug),
+                mmd.as_bytes(),
+                false,
+            )?;
+        }
+        if let Some(ref puml) = built.plantuml {
+            atomic_write_bytes(
+                &self.plantuml_path(project_slug, scene_slug),
+                puml.as_bytes(),
+                false,
+            )?;
+        }
+
+        let svg_info = render_scene_svg(&doc);
+        meta.updated_at = now;
+        project.updated_at = now;
+        atomic_write_json(&self.project_meta_path(project_slug), &project, false)?;
+
+        Ok((
+            built,
+            now,
+            svg_info.active_element_count,
+            svg_info.overlaps,
+        ))
+    }
+
+    pub async fn add_shape(
+        &self,
+        project_slug: &str,
+        scene_slug: &str,
+        req: AddShapeReq,
+    ) -> Result<(AddedShapeResult, u64, usize), AppError> {
+        validate_slug(project_slug, "project")?;
+        validate_slug(scene_slug, "scene")?;
+        let _guard = self.lock.lock().await;
+
+        let mut project = self.read_project_unlocked(project_slug)?;
+        let meta = project
+            .scenes
+            .iter_mut()
+            .find(|s| s.slug == scene_slug)
+            .ok_or_else(|| {
+                AppError::NotFound(format!(
+                    "Scene '{scene_slug}' not found in '{project_slug}'"
+                ))
+            })?;
+
+        let path = self.scene_path(project_slug, scene_slug);
+        if !path.exists() {
+            return Err(AppError::NotFound(format!(
+                "Scene file missing for '{project_slug}/{scene_slug}'"
+            )));
+        }
+
+        let bytes = fs::read(&path)?;
+        let mut doc: Value = serde_json::from_slice(&bytes)?;
+        let now = now_epoch_secs();
+        let now_ms = now.saturating_mul(1000);
+
+        let obj = doc
+            .as_object_mut()
+            .ok_or_else(|| AppError::Internal("Scene document is not a JSON object".to_string()))?;
+        let elements_val = obj
+            .entry("elements".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if !elements_val.is_array() {
+            *elements_val = Value::Array(Vec::new());
+        }
+        let elements = elements_val.as_array_mut().unwrap();
+
+        let added = build_labeled_shape(req, elements, now_ms)?;
+        elements.extend(added.elements.clone());
+
+        let active_count = elements
+            .iter()
+            .filter(|el| !el.get("isDeleted").and_then(|v| v.as_bool()).unwrap_or(false))
+            .count();
+
+        atomic_write_json(&path, &doc, false)?;
+        meta.updated_at = now;
+        project.updated_at = now;
+        atomic_write_json(&self.project_meta_path(project_slug), &project, false)?;
+
+        Ok((added, now, active_count))
+    }
+
+    pub async fn connect_shapes(
+        &self,
+        project_slug: &str,
+        scene_slug: &str,
+        req: ConnectShapesReq,
+    ) -> Result<(ConnectedShapesResult, u64, usize), AppError> {
+        validate_slug(project_slug, "project")?;
+        validate_slug(scene_slug, "scene")?;
+        let _guard = self.lock.lock().await;
+
+        let mut project = self.read_project_unlocked(project_slug)?;
+        let meta = project
+            .scenes
+            .iter_mut()
+            .find(|s| s.slug == scene_slug)
+            .ok_or_else(|| {
+                AppError::NotFound(format!(
+                    "Scene '{scene_slug}' not found in '{project_slug}'"
+                ))
+            })?;
+
+        let path = self.scene_path(project_slug, scene_slug);
+        if !path.exists() {
+            return Err(AppError::NotFound(format!(
+                "Scene file missing for '{project_slug}/{scene_slug}'"
+            )));
+        }
+
+        let bytes = fs::read(&path)?;
+        let mut doc: Value = serde_json::from_slice(&bytes)?;
+        let now = now_epoch_secs();
+        let now_ms = now.saturating_mul(1000);
+
+        let obj = doc
+            .as_object_mut()
+            .ok_or_else(|| AppError::Internal("Scene document is not a JSON object".to_string()))?;
+        let elements_val = obj
+            .entry("elements".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if !elements_val.is_array() {
+            *elements_val = Value::Array(Vec::new());
+        }
+        let elements = elements_val.as_array_mut().unwrap();
+
+        let connected = connect_existing_shapes(req, elements, now_ms)?;
+        let active_count = elements
+            .iter()
+            .filter(|el| !el.get("isDeleted").and_then(|v| v.as_bool()).unwrap_or(false))
+            .count();
+
+        atomic_write_json(&path, &doc, false)?;
+        meta.updated_at = now;
+        project.updated_at = now;
+        atomic_write_json(&self.project_meta_path(project_slug), &project, false)?;
+
+        Ok((connected, now, active_count))
+    }
+
+    pub async fn export_scene_svg(
+        &self,
+        project_slug: &str,
+        scene_slug: &str,
+    ) -> Result<SvgExportResult, AppError> {
+        let doc = self.get_scene(project_slug, scene_slug).await?;
+        Ok(render_scene_svg(&doc))
     }
 
     fn ensure_project_dirs(&self, project: &str) -> Result<(), AppError> {
@@ -971,6 +1368,130 @@ pub fn atomic_write_bytes(
 
     fs::rename(&tmp_path, path)?;
     Ok(())
+}
+
+/// Backdates `<scene>.excalidraw` by 2 seconds when companion `.mmd`/`.puml` code is
+/// written independently (e.g. via REST `/code` or MCP), so `get_scene_code` detects
+/// `external_change` immediately without pushing file timestamps into the future.
+fn backdate_scene_for_code_sync(scene_path: &Path) {
+    if let Ok(meta) = fs::metadata(scene_path) {
+        if let Ok(mtime) = meta.modified() {
+            if let Some(earlier) = mtime.checked_sub(std::time::Duration::from_secs(2)) {
+                if let Ok(file) = OpenOptions::new().write(true).open(scene_path) {
+                    let _ = file.set_modified(earlier);
+                }
+            }
+        }
+    }
+}
+
+fn normalize_added_element(raw: Value, now_ms: u64) -> Result<Value, AppError> {
+    let mut map = match raw {
+        Value::Object(m) => m,
+        _ => {
+            return Err(AppError::BadRequest(
+                "Each item in `add_elements` must be a JSON object".to_string(),
+            ))
+        }
+    };
+    let el_type = map
+        .get("type")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::BadRequest(
+                "Each item in `add_elements` must specify a non-empty `type`".to_string(),
+            )
+        })?
+        .to_string();
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seed = (now_ms ^ (seq.wrapping_mul(2654435761))) & 0x7fff_ffff;
+    if map
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
+        map.insert("id".to_string(), json!(format!("mcp-{el_type}-{seq}")));
+    }
+
+    let defaults: [(&str, Value); 19] = [
+        ("x", json!(0.0)),
+        ("y", json!(0.0)),
+        ("width", json!(160.0)),
+        ("height", json!(80.0)),
+        ("angle", json!(0)),
+        ("strokeColor", json!("#1e1e1e")),
+        ("backgroundColor", json!("transparent")),
+        ("fillStyle", json!("solid")),
+        ("strokeWidth", json!(2)),
+        ("strokeStyle", json!("solid")),
+        ("roughness", json!(1)),
+        ("opacity", json!(100)),
+        ("groupIds", json!([])),
+        ("frameId", Value::Null),
+        ("seed", json!(seed)),
+        ("version", json!(1)),
+        ("versionNonce", json!(seed.wrapping_add(17) & 0x7fff_ffff)),
+        ("isDeleted", json!(false)),
+        ("updated", json!(now_ms)),
+    ];
+    for (k, v) in defaults {
+        map.entry(k.to_string()).or_insert(v);
+    }
+    map.entry("link".to_string()).or_insert(Value::Null);
+    map.entry("locked".to_string()).or_insert(json!(false));
+
+    if el_type == "text" {
+        let text_val = map
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        map.entry("originalText".to_string())
+            .or_insert_with(|| json!(text_val));
+        map.entry("fontSize".to_string()).or_insert(json!(20));
+        map.entry("fontFamily".to_string()).or_insert(json!(5));
+        map.entry("textAlign".to_string()).or_insert(json!("left"));
+        map.entry("verticalAlign".to_string())
+            .or_insert(json!("top"));
+        map.entry("containerId".to_string()).or_insert(Value::Null);
+        map.entry("autoResize".to_string()).or_insert(json!(true));
+        map.entry("lineHeight".to_string()).or_insert(json!(1.25));
+        map.entry("roundness".to_string()).or_insert(Value::Null);
+        map.entry("boundElements".to_string())
+            .or_insert(Value::Null);
+    } else if el_type == "arrow" || el_type == "line" {
+        let w = map.get("width").and_then(|v| v.as_f64()).unwrap_or(100.0);
+        let h = map.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        map.entry("points".to_string())
+            .or_insert_with(|| json!([[0.0, 0.0], [w, h]]));
+        map.entry("lastCommittedPoint".to_string())
+            .or_insert(Value::Null);
+        map.entry("startBinding".to_string()).or_insert(Value::Null);
+        map.entry("endBinding".to_string()).or_insert(Value::Null);
+        map.entry("startArrowhead".to_string())
+            .or_insert(Value::Null);
+        if el_type == "arrow" {
+            map.entry("endArrowhead".to_string())
+                .or_insert(json!("arrow"));
+        } else {
+            map.entry("endArrowhead".to_string()).or_insert(Value::Null);
+        }
+        map.entry("roundness".to_string())
+            .or_insert_with(|| json!({ "type": 2 }));
+        map.entry("boundElements".to_string())
+            .or_insert_with(|| json!([]));
+    } else {
+        map.entry("roundness".to_string())
+            .or_insert_with(|| json!({ "type": 3 }));
+        map.entry("boundElements".to_string())
+            .or_insert_with(|| json!([]));
+    }
+
+    Ok(Value::Object(map))
 }
 
 fn expand_user_path(raw: &str) -> PathBuf {

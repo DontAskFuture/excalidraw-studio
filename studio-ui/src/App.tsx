@@ -26,8 +26,10 @@ import type {
 
 import {
   api,
+  STUDIO_CLIENT_ID,
   type ProjectSummary,
   type SceneMeta,
+  type StudioLiveEvent,
 } from "./api";
 import {
   excalidrawToMermaid,
@@ -514,18 +516,28 @@ export default function App() {
   }, [activeCodeFormat]);
 
   const openScene = useCallback(
-    async (projectSlug: string, sceneSlug: string) => {
+    async (
+      projectSlug: string,
+      sceneSlug: string,
+      options?: { skipFlush?: boolean; preserveViewport?: boolean },
+    ) => {
       const exApi = apiRef.current;
       if (!exApi) {
         return;
       }
 
-      await flushPendingSave(false);
+      if (!options?.skipFlush) {
+        await flushPendingSave(false);
+      }
       clearTimers();
       codeSyncTokenRef.current++;
 
       loadingSceneRef.current = true;
       try {
+        const prevElementsCount = getNonDeletedElements(
+          exApi.getSceneElements(),
+        ).length;
+        const currentAppState = exApi.getAppState();
         const [doc, codeDoc] = await Promise.all([
           api.getScene(projectSlug, sceneSlug),
           api.getSceneCode(projectSlug, sceneSlug).catch(() => null),
@@ -613,10 +625,20 @@ export default function App() {
 
         const hasSavedViewport =
           doc.appState && typeof doc.appState.scrollX === "number";
-        const restoredAppState = restoreAppState(
+        const baseAppState = restoreAppState(
           doc.appState || {},
-          exApi.getAppState(),
+          currentAppState,
         );
+        const keepViewport =
+          Boolean(options?.preserveViewport) && prevElementsCount > 0;
+        const restoredAppState = keepViewport
+          ? {
+              ...baseAppState,
+              scrollX: currentAppState.scrollX,
+              scrollY: currentAppState.scrollY,
+              zoom: currentAppState.zoom,
+            }
+          : baseAppState;
 
         let uploadedSet = uploadedAssetsByProjectRef.current.get(projectSlug);
         if (!uploadedSet) {
@@ -644,9 +666,11 @@ export default function App() {
           exApi.addFiles(filesArray as any);
         }
 
-        exApi.history.clear();
+        if (!options?.preserveViewport) {
+          exApi.history.clear();
+        }
 
-        if (!hasSavedViewport) {
+        if (!hasSavedViewport && !keepViewport) {
           const visible = getNonDeletedElements(restoredElements);
           if (visible.length > 0) {
             exApi.setViewport({
@@ -770,6 +794,44 @@ export default function App() {
       window.removeEventListener("studio:open-code-sync", onOpenCodeSync);
     };
   }, [flushPendingSave]);
+
+  // Live SSE subscription: immediately reflect MCP and cross-tab updates on the canvas
+  useEffect(() => {
+    if (typeof EventSource === "undefined") {
+      return;
+    }
+    const source = new EventSource("/api/events");
+    const onStudioEvent = (event: MessageEvent) => {
+      try {
+        const payload = JSON.parse(event.data) as StudioLiveEvent;
+        if (payload.client_id && payload.client_id === STUDIO_CLIENT_ID) {
+          return;
+        }
+        void refreshProjects();
+        const active = activeTargetRef.current;
+        if (
+          active &&
+          payload.project === active.project &&
+          payload.scene === active.scene &&
+          (payload.kind === "scene_updated" ||
+            payload.kind === "scene_code_updated") &&
+          !loadingSceneRef.current
+        ) {
+          void openScene(active.project, active.scene, {
+            skipFlush: true,
+            preserveViewport: true,
+          });
+        }
+      } catch {
+        // ignore malformed keepalive/event payloads
+      }
+    };
+    source.addEventListener("studio", onStudioEvent as EventListener);
+    return () => {
+      source.removeEventListener("studio", onStudioEvent as EventListener);
+      source.close();
+    };
+  }, [openScene, refreshProjects]);
 
   const handleCanvasChange = useCallback(
     (

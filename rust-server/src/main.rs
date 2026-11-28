@@ -1,3 +1,6 @@
+mod diagram;
+mod events;
+mod mcp;
 mod models;
 mod storage;
 
@@ -5,13 +8,16 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use serde_json::Value;
 use tower_http::compression::CompressionLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
+use crate::events::EventBus;
+use crate::mcp::McpService;
 use crate::models::{
     AppError, CreateProjectReq, CreateSceneReq, OkResp, PickFolderResp, ProjectFile,
     ProjectsListResponse, RenameProjectReq, RevealReq, SaveSceneCodeReq, SaveSceneCodeResp,
@@ -21,47 +27,123 @@ use crate::models::{
 use crate::storage::Storage;
 
 #[derive(Clone)]
-struct AppState {
-    storage: Storage,
+pub(crate) struct AppState {
+    pub(crate) storage: Storage,
+    pub(crate) mcp: McpService,
+    pub(crate) events: EventBus,
 }
 
-#[tokio::main(worker_threads = 2)]
-async fn main() {
-    let (dist_dir, data_dir) = resolve_dirs();
-    let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
-    let port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(3001);
+struct CliArgs {
+    mcp_stdio: bool,
+    host: Option<String>,
+    port: Option<u16>,
+    data_dir: Option<PathBuf>,
+    base_url: Option<String>,
+}
 
-    let storage = Storage::new(data_dir.clone()).expect("Failed to initialize data directory");
-    storage
-        .bootstrap_if_empty()
-        .await
+fn parse_cli_args() -> CliArgs {
+    let mut parsed = CliArgs {
+        mcp_stdio: false,
+        host: None,
+        port: None,
+        data_dir: None,
+        base_url: None,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--mcp" | "mcp" => parsed.mcp_stdio = true,
+            "--host" => {
+                parsed.host = args.next();
+            }
+            "--port" => {
+                parsed.port = args.next().and_then(|s| s.parse().ok());
+            }
+            "--data-dir" => {
+                parsed.data_dir = args.next().map(PathBuf::from);
+            }
+            "--base-url" => {
+                parsed.base_url = args.next();
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--host=") {
+                    parsed.host = Some(val.to_string());
+                } else if let Some(val) = other.strip_prefix("--port=") {
+                    parsed.port = val.parse().ok();
+                } else if let Some(val) = other.strip_prefix("--data-dir=") {
+                    parsed.data_dir = Some(PathBuf::from(val));
+                } else if let Some(val) = other.strip_prefix("--base-url=") {
+                    parsed.base_url = Some(val.to_string());
+                }
+            }
+        }
+    }
+    parsed
+}
+
+fn main() {
+    let cli = parse_cli_args();
+    let (dist_dir, default_data_dir) = resolve_dirs();
+    let data_dir = cli.data_dir.unwrap_or(default_data_dir);
+    let host = cli
+        .host
+        .or_else(|| std::env::var("HOST").ok())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let port: u16 = cli
+        .port
+        .or_else(|| std::env::var("PORT").ok().and_then(|s| s.parse().ok()))
+        .unwrap_or(3001);
+    let base_url = cli
+        .base_url
+        .or_else(|| std::env::var("EXCALIDRAW_BASE_URL").ok())
+        .unwrap_or_else(|| format!("http://{host}:{port}"));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("Failed to create Tokio runtime");
+
+    let storage = Storage::new(data_dir).expect("Failed to initialize data directory");
+    rt.block_on(storage.bootstrap_if_empty())
         .expect("Failed to bootstrap default workspace");
 
-    let active_data = storage.data_dir_str();
-    let state = AppState { storage };
-    let app = build_router(state, dist_dir.clone());
+    if cli.mcp_stdio {
+        mcp::run_stdio(storage, base_url, &rt);
+        return;
+    }
 
-    let addr: SocketAddr = format!("{host}:{port}")
-        .parse()
-        .expect("Invalid HOST:PORT listen address");
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .unwrap_or_else(|e| panic!("Failed to bind {addr}: {e}"));
+    rt.block_on(async move {
+        let active_data = storage.data_dir_str();
+        let events = EventBus::new(storage.clone());
+        events.clone().spawn_cross_process_watcher();
+        let mcp = McpService::new(storage.clone(), events.clone(), base_url.clone());
+        let state = AppState {
+            storage,
+            mcp,
+            events,
+        };
+        let app = build_router(state, dist_dir.clone());
 
-    println!(
-        "Listening on http://{addr} (dist={}, data={})",
-        dist_dir.display(),
-        active_data
-    );
-    let _ = std::io::Write::flush(&mut std::io::stdout());
+        let addr: SocketAddr = format!("{host}:{port}")
+            .parse()
+            .expect("Invalid HOST:PORT listen address");
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to bind {addr}: {e}"));
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .expect("Server error");
+        println!(
+            "Listening on http://{addr} (mcp=http://{addr}/mcp, dist={}, data={})",
+            dist_dir.display(),
+            active_data
+        );
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+            .expect("Server error");
+    });
 }
 
 fn resolve_dirs() -> (PathBuf, PathBuf) {
@@ -153,11 +235,22 @@ fn build_router(state: AppState, dist_dir: PathBuf) -> Router {
             get(get_scene_code).put(save_scene_code),
         )
         .route(
+            "/api/projects/:project/scenes/:scene/preview.svg",
+            get(get_scene_svg),
+        )
+        .route("/api/events", get(events::http_events))
+        .route(
             "/api/storage/config",
             get(get_storage_config).put(update_storage_config),
         )
         .route("/api/storage/pick-folder", post(pick_storage_folder))
         .route("/api/reveal", post(reveal_in_finder))
+        .route(
+            "/mcp",
+            post(mcp::http_post)
+                .get(mcp::http_get)
+                .delete(mcp::http_delete),
+        )
         .fallback_service(static_service)
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .layer(CompressionLayer::new())
@@ -176,42 +269,76 @@ async fn list_projects(
     }))
 }
 
+fn extract_client_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-studio-client-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 async fn create_project(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<CreateProjectReq>,
 ) -> Result<Json<ProjectFile>, AppError> {
     let created = state.storage.create_project(&req.name).await?;
+    let cid = extract_client_id(&headers);
+    state
+        .events
+        .emit("projects_changed", Some(&created.slug), None, "api", cid.as_deref());
     Ok(Json(created))
 }
 
 async fn rename_project(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(project): AxumPath<String>,
     Json(req): Json<RenameProjectReq>,
 ) -> Result<Json<ProjectFile>, AppError> {
     let updated = state.storage.rename_project(&project, &req.name).await?;
+    let cid = extract_client_id(&headers);
+    state
+        .events
+        .emit("projects_changed", Some(&project), None, "api", cid.as_deref());
     Ok(Json(updated))
 }
 
 async fn delete_project(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(project): AxumPath<String>,
 ) -> Result<StatusCode, AppError> {
     state.storage.delete_project(&project).await?;
+    let cid = extract_client_id(&headers);
+    state
+        .events
+        .emit("projects_changed", Some(&project), None, "api", cid.as_deref());
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn create_scene(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(project): AxumPath<String>,
     Json(req): Json<CreateSceneReq>,
 ) -> Result<Json<SceneMeta>, AppError> {
     let created = state.storage.create_scene(&project, req).await?;
+    let cid = extract_client_id(&headers);
+    state.events.emit(
+        "scene_created",
+        Some(&project),
+        Some(&created.slug),
+        "api",
+        cid.as_deref(),
+    );
     Ok(Json(created))
 }
 
 async fn update_scene_meta(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath((project, scene)): AxumPath<(String, String)>,
     Json(req): Json<UpdateSceneMetaReq>,
 ) -> Result<Json<UpdateSceneMetaResp>, AppError> {
@@ -219,14 +346,31 @@ async fn update_scene_meta(
         .storage
         .update_scene_meta(&project, &scene, req)
         .await?;
+    let cid = extract_client_id(&headers);
+    state.events.emit(
+        "projects_changed",
+        Some(&updated.project),
+        Some(&updated.scene.slug),
+        "api",
+        cid.as_deref(),
+    );
     Ok(Json(updated))
 }
 
 async fn delete_scene(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath((project, scene)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, AppError> {
     state.storage.delete_scene(&project, &scene).await?;
+    let cid = extract_client_id(&headers);
+    state.events.emit(
+        "projects_changed",
+        Some(&project),
+        Some(&scene),
+        "api",
+        cid.as_deref(),
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -240,10 +384,19 @@ async fn get_scene(
 
 async fn save_scene(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath((project, scene)): AxumPath<(String, String)>,
     Json(payload): Json<SceneSavePayload>,
 ) -> Result<Json<SaveSceneResp>, AppError> {
     let updated_at = state.storage.save_scene(&project, &scene, payload).await?;
+    let cid = extract_client_id(&headers);
+    state.events.emit(
+        "scene_updated",
+        Some(&project),
+        Some(&scene),
+        "api",
+        cid.as_deref(),
+    );
     let saved_path = state
         .storage
         .scene_path(&project, &scene)
@@ -275,11 +428,42 @@ async fn get_scene_code(
 
 async fn save_scene_code(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath((project, scene)): AxumPath<(String, String)>,
     Json(req): Json<SaveSceneCodeReq>,
 ) -> Result<Json<SaveSceneCodeResp>, AppError> {
     let resp = state.storage.save_scene_code(&project, &scene, req).await?;
+    let cid = extract_client_id(&headers);
+    state.events.emit(
+        "scene_code_updated",
+        Some(&project),
+        Some(&scene),
+        "api",
+        cid.as_deref(),
+    );
     Ok(Json(resp))
+}
+
+async fn get_scene_svg(
+    State(state): State<AppState>,
+    AxumPath((project, scene)): AxumPath<(String, String)>,
+) -> Result<Response, AppError> {
+    let rendered = state.storage.export_scene_svg(&project, &scene).await?;
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            ),
+        ],
+        rendered.svg,
+    )
+        .into_response())
 }
 
 async fn get_storage_config(
@@ -403,16 +587,26 @@ mod tests {
 
         let storage = Storage::new(data_dir.clone()).unwrap();
         storage.bootstrap_if_empty().await.unwrap();
-        let app = build_router(AppState { storage }, dist_dir);
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let events = EventBus::new(storage.clone());
+        let mcp = McpService::new(storage.clone(), events.clone(), base_url.clone());
+        let app = build_router(
+            AppState {
+                storage,
+                mcp,
+                events,
+            },
+            dist_dir,
+        );
+
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
 
         TestHarness {
-            base_url: format!("http://{addr}"),
+            base_url,
             root_dir,
             data_dir,
             client: reqwest::Client::new(),
@@ -822,5 +1016,542 @@ mod tests {
             .unwrap();
         assert_eq!(reset["is_custom_data_dir"], false);
         assert_eq!(reset["data_dir"], default_dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_http_lifecycle_tools_resources_and_prompts() {
+        let h = spawn_test_server().await;
+        let mcp_url = format!("{}/mcp", h.base_url);
+
+        // 1. GET /mcp returns 405 Method Not Allowed per Streamable HTTP spec.
+        let get_resp = h.client.get(&mcp_url).send().await.unwrap();
+        assert_eq!(get_resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+
+        // 2. Non-loopback Origin is blocked with 403 Forbidden.
+        let evil_resp = h
+            .client
+            .post(&mcp_url)
+            .header("Origin", "https://evil.example")
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 3. Initialize with loopback Origin and capture Mcp-Session-Id.
+        let init_resp = h
+            .client
+            .post(&mcp_url)
+            .header("Origin", "http://127.0.0.1:3001")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test-client", "version": "1.0.0" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status(), reqwest::StatusCode::OK);
+        let session_id = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .expect("missing mcp-session-id")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let init_body: Value = init_resp.json().await.unwrap();
+        assert_eq!(init_body["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(init_body["result"]["serverInfo"]["name"], "excalidraw-studio");
+
+        // 4. notifications/initialized returns 202 Accepted.
+        let notif_resp = h
+            .client
+            .post(&mcp_url)
+            .header("Mcp-Session-Id", &session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(notif_resp.status(), reqwest::StatusCode::ACCEPTED);
+
+        // 5. tools/list exposes all Studio tools.
+        let list_tools: Value = h
+            .client
+            .post(&mcp_url)
+            .header("Mcp-Session-Id", &session_id)
+            .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tools = list_tools["result"]["tools"].as_array().unwrap();
+        assert!(tools.len() >= 13);
+        assert!(tools.iter().any(|t| t["name"] == "create_scene"));
+        assert!(tools.iter().any(|t| t["name"] == "update_scene_elements"));
+
+        // 6. Create project + scene with Mermaid diagram via MCP tools.
+        let proj_call: Value = h
+            .client
+            .post(&mcp_url)
+            .header("Mcp-Session-Id", &session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_project",
+                    "arguments": { "name": "MCP Diagrams" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(proj_call["result"]["isError"], false);
+        assert_eq!(proj_call["result"]["structuredContent"]["slug"], "mcp-diagrams");
+
+        let mmd = "flowchart LR\n  Agent[\"MCP Client\"] --> Studio[\"Excalidraw Studio\"]\n";
+        let scene_call: Value = h
+            .client
+            .post(&mcp_url)
+            .header("Mcp-Session-Id", &session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_scene",
+                    "arguments": {
+                        "project": "mcp-diagrams",
+                        "name": "Agent Flow",
+                        "mermaid": mmd
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(scene_call["result"]["isError"], false);
+        assert_eq!(scene_call["result"]["structuredContent"]["scene"]["slug"], "agent-flow");
+        assert!(scene_call["result"]["structuredContent"]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/?project=mcp-diagrams&scene=agent-flow"));
+
+        // get_scene_code immediately detects external_change="mermaid" without waiting.
+        let code_call: Value = h
+            .client
+            .post(&mcp_url)
+            .header("Mcp-Session-Id", &session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_scene_code",
+                    "arguments": { "project": "mcp-diagrams", "scene": "agent-flow" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(code_call["result"]["structuredContent"]["mermaid"], mmd);
+        assert_eq!(
+            code_call["result"]["structuredContent"]["external_change"],
+            "mermaid"
+        );
+
+        // 7. Incrementally add, patch, and delete Excalidraw canvas elements.
+        let add_call: Value = h
+            .client
+            .post(&mcp_url)
+            .header("Mcp-Session-Id", &session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "update_scene_elements",
+                    "arguments": {
+                        "project": "mcp-diagrams",
+                        "scene": "agent-flow",
+                        "add_elements": [
+                            { "id": "node-a", "type": "rectangle", "x": 100, "y": 100, "width": 180, "height": 80 },
+                            { "id": "label-a", "type": "text", "x": 120, "y": 130, "text": "MCP Server" }
+                        ]
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(add_call["result"]["isError"], false);
+        assert_eq!(add_call["result"]["structuredContent"]["active_element_count"], 2);
+
+        let patch_call: Value = h
+            .client
+            .post(&mcp_url)
+            .header("Mcp-Session-Id", &session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "update_scene_elements",
+                    "arguments": {
+                        "project": "mcp-diagrams",
+                        "scene": "agent-flow",
+                        "update_elements": [{ "id": "node-a", "width": 240 }],
+                        "delete_element_ids": ["label-a"]
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(patch_call["result"]["isError"], false);
+        assert_eq!(patch_call["result"]["structuredContent"]["active_element_count"], 1);
+
+        // 8. Save PlantUML code via save_scene_code and read back via MCP resources.
+        let puml = "@startuml\nAlice -> Bob: MCP Call\n@enduml\n";
+        let puml_call: Value = h
+            .client
+            .post(&mcp_url)
+            .header("Mcp-Session-Id", &session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "save_scene_code",
+                    "arguments": {
+                        "project": "mcp-diagrams",
+                        "scene": "agent-flow",
+                        "plantuml": puml
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(puml_call["result"]["isError"], false);
+
+        let res_list: Value = h
+            .client
+            .post(&mcp_url)
+            .header("Mcp-Session-Id", &session_id)
+            .json(&json!({ "jsonrpc": "2.0", "id": 9, "method": "resources/list" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let resources = res_list["result"]["resources"].as_array().unwrap();
+        assert!(resources
+            .iter()
+            .any(|r| r["uri"] == "excalidraw://projects/mcp-diagrams/scenes/agent-flow/plantuml"));
+
+        let res_read: Value = h
+            .client
+            .post(&mcp_url)
+            .header("Mcp-Session-Id", &session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "resources/read",
+                "params": { "uri": "excalidraw://projects/mcp-diagrams/scenes/agent-flow/plantuml" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(res_read["result"]["contents"][0]["text"], puml);
+
+        // 9. Prompts & tool error handling.
+        let prompt_get: Value = h
+            .client
+            .post(&mcp_url)
+            .header("Mcp-Session-Id", &session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "prompts/get",
+                "params": {
+                    "name": "create_architecture_diagram",
+                    "arguments": { "topic": "Order Pipeline", "project": "mcp-diagrams", "format": "plantuml" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(prompt_get["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Order Pipeline"));
+
+        let missing_call: Value = h
+            .client
+            .post(&mcp_url)
+            .header("Mcp-Session-Id", &session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_scene",
+                    "arguments": { "project": "mcp-diagrams", "scene": "does-not-exist" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(missing_call["result"]["isError"], true);
+
+        // 10. DELETE /mcp closes session cleanly.
+        let del_resp = h
+            .client
+            .delete(&mcp_url)
+            .header("Mcp-Session-Id", &session_id)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), reqwest::StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn mcp_batch_and_parse_errors() {
+        let h = spawn_test_server().await;
+        let storage = Storage::new(h.data_dir.clone()).unwrap();
+        let events = EventBus::new(storage.clone());
+        let svc = McpService::new(storage, events, h.base_url.clone());
+
+        let parse_err = svc.handle_json_message("{not valid json").await.unwrap_err();
+        assert_eq!(parse_err["error"]["code"], -32700);
+
+        let batch = json!([
+            { "jsonrpc": "2.0", "method": "notifications/initialized" },
+            { "jsonrpc": "2.0", "id": "a", "method": "ping" },
+            { "jsonrpc": "2.0", "id": "b", "method": "resources/templates/list" }
+        ]);
+        let batch_resp = svc
+            .handle_json_message(&batch.to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        let arr = batch_resp.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], "a");
+        assert_eq!(arr[1]["id"], "b");
+        assert_eq!(arr[1]["result"]["resourceTemplates"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn mcp_high_level_draw_diagram_shapes_svg_and_live_sse() {
+        let h = spawn_test_server().await;
+        let mcp_url = format!("{}/mcp", h.base_url);
+
+        // Open an SSE stream to /api/events before the agent draws.
+        let sse_client = reqwest::Client::new();
+        let mut sse_resp = sse_client
+            .get(format!("{}/api/events", h.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+
+        // 1. draw_diagram lays out nodes + edges with zero overlaps and synced .mmd/.puml.
+        let draw_call: Value = h
+            .client
+            .post(&mcp_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "draw_diagram",
+                    "arguments": {
+                        "project": "default",
+                        "scene": "scratchpad",
+                        "title": "Order Pipeline",
+                        "direction": "LR",
+                        "nodes": [
+                            { "id": "client", "label": "Web Client", "shape": "rectangle", "color": "blue" },
+                            { "id": "api", "label": "API Gateway", "shape": "rectangle", "color": "orange" },
+                            { "id": "auth", "label": "Valid Token?", "shape": "diamond", "color": "yellow" },
+                            { "id": "db", "label": "Orders DB", "shape": "ellipse", "color": "green" }
+                        ],
+                        "edges": [
+                            { "from": "client", "to": "api", "label": "HTTPS" },
+                            { "from": "api", "to": "auth" },
+                            { "from": "auth", "to": "db", "label": "yes", "style": "dashed" }
+                        ]
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(draw_call["result"]["isError"], false);
+        let sc = &draw_call["result"]["structuredContent"];
+        assert_eq!(sc["overlaps"].as_array().unwrap().len(), 0);
+        assert!(sc["mermaid"].as_str().unwrap().contains("flowchart LR"));
+        assert!(sc["plantuml"].as_str().unwrap().contains("@startuml"));
+        assert_eq!(sc["edge_ids"].as_array().unwrap().len(), 3);
+
+        // Confirm SSE stream received the live MCP scene_updated event promptly.
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(3), sse_resp.chunk())
+            .await
+            .expect("timed out waiting for SSE event")
+            .unwrap()
+            .expect("SSE stream closed unexpectedly");
+        let chunk_str = String::from_utf8_lossy(&chunk);
+        assert!(
+            chunk_str.contains("scene_updated") && chunk_str.contains("scratchpad"),
+            "unexpected SSE payload: {chunk_str}"
+        );
+
+        // 2. add_shape + connect_shapes adds a new node and binds an arrow from db -> cache.
+        let shape_call: Value = h
+            .client
+            .post(&mcp_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "add_shape",
+                    "arguments": {
+                        "project": "default",
+                        "scene": "scratchpad",
+                        "id": "cache",
+                        "type": "rectangle",
+                        "label": "Redis Cache",
+                        "color": "purple"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(shape_call["result"]["isError"], false);
+        assert_eq!(shape_call["result"]["structuredContent"]["shape_id"], "cache");
+
+        let conn_call: Value = h
+            .client
+            .post(&mcp_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "connect_shapes",
+                    "arguments": {
+                        "project": "default",
+                        "scene": "scratchpad",
+                        "from_id": "db",
+                        "to_id": "cache",
+                        "label": "invalidate",
+                        "style": "dashed"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(conn_call["result"]["isError"], false);
+        assert!(conn_call["result"]["structuredContent"]["arrow_id"].is_string());
+
+        // 3. export_scene_svg MCP tool and GET /preview.svg return valid SVG with zero overlaps.
+        let svg_call: Value = h
+            .client
+            .post(&mcp_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "export_scene_svg",
+                    "arguments": { "project": "default", "scene": "scratchpad" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(svg_call["result"]["isError"], false);
+        let svg_text = svg_call["result"]["structuredContent"]["svg"].as_str().unwrap();
+        assert!(svg_text.starts_with("<svg "));
+        assert!(svg_text.contains("Order Pipeline"));
+        assert!(svg_text.contains("Redis Cache"));
+        assert_eq!(
+            svg_call["result"]["structuredContent"]["overlaps"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let http_svg = h
+            .client
+            .get(format!("{}/api/projects/default/scenes/scratchpad/preview.svg", h.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(http_svg.status(), reqwest::StatusCode::OK);
+        assert!(http_svg
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("image/svg+xml"));
+        assert!(http_svg.text().await.unwrap().contains("Redis Cache"));
     }
 }

@@ -178,6 +178,7 @@ name = "excalidraw-rust-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-core",
  "reqwest",
  "serde",
  "serde_json",

@@ -35,8 +35,29 @@ export interface StorageConfigStatus {
   is_custom_data_dir: boolean;
 }
 
+export interface StudioLiveEvent {
+  event_id: string;
+  kind:
+    | "projects_changed"
+    | "scene_created"
+    | "scene_updated"
+    | "scene_code_updated"
+    | string;
+  project?: string | null;
+  scene?: string | null;
+  source: string;
+  client_id?: string | null;
+  updated_at: number;
+}
+
+export const STUDIO_CLIENT_ID = `studio-${Date.now().toString(36)}-${Math.random()
+  .toString(36)
+  .slice(2, 8)}`;
+
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const headers = new Headers(init?.headers);
+  headers.set("X-Studio-Client-Id", STUDIO_CLIENT_ID);
+  const res = await fetch(url, { ...init, headers });
   if (!res.ok) {
     let msg = `${res.status} ${res.statusText}`;
     try {

@@ -7,6 +7,7 @@ BIN_PATH="$ROOT_DIR/rust-server/target/release/excalidraw-rust-server"
 
 FORCE_BUILD=0
 BUILD_ONLY=0
+MCP_STDIO=0
 CUSTOM_HOST="${HOST:-127.0.0.1}"
 CUSTOM_PORT="${PORT:-3001}"
 CUSTOM_DATA_DIR="${EXCALIDRAW_DATA_DIR:-}"
@@ -21,6 +22,7 @@ Usage:
 Options:
   -b, --build             Rebuild Studio UI (Vite -> rust-server/dist) and Rust server
       --build-only        Rebuild Studio UI and Rust release binary, then exit
+      --mcp               Run as an MCP (Model Context Protocol) server over stdio
       --port <PORT>       Listen port (default: 3001, or $PORT)
       --host <HOST>       Bind host (default: 127.0.0.1, or $HOST)
       --data-dir <PATH>   Autosave root directory (default: rust-server/data, or $EXCALIDRAW_DATA_DIR)
@@ -37,6 +39,10 @@ while [[ $# -gt 0 ]]; do
     --build-only)
       FORCE_BUILD=1
       BUILD_ONLY=1
+      shift
+      ;;
+    --mcp)
+      MCP_STDIO=1
       shift
       ;;
     --port)
@@ -85,6 +91,26 @@ if [[ "$FORCE_BUILD" -eq 1 || ! -x "$BIN_PATH" ]]; then
   need_rust_build=1
 fi
 
+if [[ "$MCP_STDIO" -eq 1 ]]; then
+  if [[ "$need_rust_build" -eq 1 ]]; then
+    if ! command -v cargo >/dev/null 2>&1; then
+      echo "Error: 'cargo' (Rust toolchain) is not installed. Install via https://rustup.rs" >&2
+      exit 1
+    fi
+    (cd "$ROOT_DIR/rust-server" && cargo build --release >&2)
+  fi
+  export HOST="$CUSTOM_HOST"
+  export PORT="$CUSTOM_PORT"
+  export EXCALIDRAW_DIST_DIR="${EXCALIDRAW_DIST_DIR:-$DIST_DIR}"
+  if [[ -n "$CUSTOM_DATA_DIR" ]]; then
+    export EXCALIDRAW_DATA_DIR="$CUSTOM_DATA_DIR"
+  else
+    export EXCALIDRAW_DATA_DIR="$ROOT_DIR/rust-server/data"
+  fi
+  cd "$ROOT_DIR/rust-server"
+  exec "$BIN_PATH" --mcp
+fi
+
 if [[ "$need_ui_build" -eq 1 ]]; then
   if [[ ! -d "$ROOT_DIR/node_modules" ]]; then
     echo "Installing JavaScript dependencies (node_modules not found)..."
@@ -125,6 +151,7 @@ fi
 
 echo "Starting Excalidraw Studio (native Rust server, no Docker):"
 echo "  URL:      http://${HOST}:${PORT}"
+echo "  MCP HTTP: http://${HOST}:${PORT}/mcp"
 echo "  Data dir: ${EXCALIDRAW_DATA_DIR}"
 echo "  UI dist:  ${EXCALIDRAW_DIST_DIR}"
 
