@@ -53,6 +53,7 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
     public var document: ExcalidrawDocument = .empty()
     public var camera: CanvasCamera = CanvasCamera()
     public var selectedIDs: Set<String> = []
+    public var hiddenElementIDs: Set<String> = []
     public var draftElement: ExcalidrawElement?
     public var marqueeRect: CGRect?
     public var gridMode: CanvasGridMode = .none
@@ -135,13 +136,15 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         camera: CanvasCamera,
         selectedIDs: Set<String> = [],
         draftElement: ExcalidrawElement? = nil,
-        marqueeRect: CGRect? = nil
+        marqueeRect: CGRect? = nil,
+        hiddenElementIDs: Set<String> = []
     ) {
         self.document = document
         self.camera = camera
         self.selectedIDs = selectedIDs
         self.draftElement = draftElement
         self.marqueeRect = marqueeRect
+        self.hiddenElementIDs = hiddenElementIDs
     }
 
     /// Clears all cached element vertex buffers and CoreText glyph textures.
@@ -367,6 +370,9 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
 
         // 2. Render active elements in document z-order.
         for element in activeElements {
+            if hiddenElementIDs.contains(element.id) {
+                continue
+            }
             switch element.type {
             case .text:
                 encodeTextElement(

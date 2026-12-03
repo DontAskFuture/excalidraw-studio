@@ -1,8 +1,15 @@
+import CoreText
 import ExcalidrawCore
 import ExcalidrawRenderer
 import ExcalidrawSync
 import SwiftUI
 import UniformTypeIdentifiers
+
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 // MARK: - Drag-and-Drop Scene Transfer Payload
 
@@ -365,6 +372,7 @@ public struct StudioRootView: View {
             MetalCanvasView(
                 sceneStore: sceneStore,
                 gridMode: viewModel.gridMode,
+                hiddenElementIDs: viewModel.inlineTextSession?.textElementID.map { [$0] } ?? [],
                 applePencilOnlyDrawing: viewModel.applePencilOnlyDrawing,
                 onViewportSizeChanged: { size in
                     viewModel.viewportSize = size
@@ -395,7 +403,7 @@ public struct StudioRootView: View {
             .ignoresSafeArea(edges: [.bottom])
             #endif
 
-            // 3. Inline Text Editor Overlay
+            // 3. Direct On-Canvas Inline Text Editor (matches web Excalidraw centered in-shape editing)
             if let session = viewModel.inlineTextSession {
                 InlineTextEditorOverlay(
                     session: Binding(
@@ -403,10 +411,10 @@ public struct StudioRootView: View {
                         set: { viewModel.inlineTextSession = $0 }
                     ),
                     camera: sceneStore.camera,
-                    viewportSize: viewModel.viewportSize,
-                    onCommit: { viewModel.commitInlineTextEdit() },
-                    onCancel: { viewModel.cancelInlineTextEdit() }
+                    canvasBackgroundHex: sceneStore.document.appState.viewBackgroundColor,
+                    onCommit: { viewModel.commitInlineTextEdit() }
                 )
+                .ignoresSafeArea(edges: [.bottom])
             }
 
             // 4. Floating HUD Chrome (Top Dock, Inspector, Utility Controls, Status Badges)
@@ -618,62 +626,419 @@ public struct StudioRootView: View {
     }
 }
 
-// MARK: - Inline Text Editor Overlay
+// MARK: - Direct On-Canvas Inline Text Editor (Web Excalidraw Parity)
 
 private struct InlineTextEditorOverlay: View {
     @Binding var session: InlineTextEditSession
     let camera: CanvasCamera
-    let viewportSize: CGSize
+    let canvasBackgroundHex: String
     let onCommit: () -> Void
-    let onCancel: () -> Void
-
-    @FocusState private var isFocused: Bool
 
     var body: some View {
-        let screenPoint = camera.sceneToScreen(session.scenePoint)
-        let boxWidth: CGFloat = 240
-        let boxHeight: CGFloat = 112
-        let clampedX = min(max(screenPoint.x, boxWidth * 0.5 + 16), max(viewportSize.width - boxWidth * 0.5 - 16, boxWidth * 0.5 + 16))
-        let clampedY = min(max(screenPoint.y, boxHeight * 0.5 + 80), max(viewportSize.height - boxHeight * 0.5 - 24, boxHeight * 0.5 + 80))
+        let zoom = CGFloat(max(camera.zoom, 0.1))
+        let scaledFontSize = max(CGFloat(session.fontSize) * zoom, 6.0)
+        let layout = computeOverlayGeometry(zoom: zoom, scaledFontSize: scaledFontSize)
 
-        ZStack {
-            // Tap outside commits the inline text edit cleanly.
-            Color.black.opacity(0.06)
-                .ignoresSafeArea()
+        ZStack(alignment: .topLeading) {
+            // Transparent click/tap-outside catcher commits seamlessly like web Excalidraw.
+            Color.clear
+                .contentShape(Rectangle())
                 .onTapGesture {
                     onCommit()
                 }
 
-            VStack(spacing: 8) {
-                TextEditor(text: $session.text)
-                    .font(.system(size: max(14, min(CGFloat(session.fontSize), 26))))
-                    .focused($isFocused)
-                    .frame(height: 62)
-                    .padding(6)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-
-                HStack {
-                    Button("Cancel", role: .cancel, action: onCancel)
-                        .font(.system(size: 12, weight: .medium))
-                    Spacer()
-                    Button("Done", action: onCommit)
-                        .font(.system(size: 12, weight: .semibold))
-                        .buttonStyle(.borderedProminent)
-                        .tint(StudioPalette.accentColor)
+            DirectCanvasTextEditor(
+                text: $session.text,
+                fontFamily: session.fontFamily,
+                fontSize: scaledFontSize,
+                textColorHex: session.textColorHex,
+                textAlign: session.textAlign,
+                centerVertically: layout.centerVertically,
+                onCommit: onCommit
+            )
+            .frame(width: layout.size.width, height: layout.size.height)
+            .background {
+                if layout.drawsArrowPill {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(Color(studioHex: canvasBackgroundHex).opacity(0.92))
                 }
             }
-            .padding(10)
-            .frame(width: boxWidth)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(StudioPalette.accentColor.opacity(0.6), lineWidth: 1.5)
-            )
-            .shadow(color: Color.black.opacity(0.18), radius: 14, x: 0, y: 6)
-            .position(x: clampedX, y: clampedY)
+            .rotationEffect(Angle(radians: session.containerAngle))
+            .position(x: layout.center.x, y: layout.center.y)
         }
-        .onAppear {
-            isFocused = true
+    }
+
+    private struct OverlayGeometry {
+        let center: CGPoint
+        let size: CGSize
+        let centerVertically: Bool
+        let drawsArrowPill: Bool
+    }
+
+    private func computeOverlayGeometry(zoom: CGFloat, scaledFontSize: CGFloat) -> OverlayGeometry {
+        let lineHeight = scaledFontSize * 1.25
+        let sampleText = session.text.isEmpty ? "M" : (session.text.hasSuffix("\n") ? session.text + " " : session.text)
+        let dummyColor = ColorParser.cgColor(from: SIMD4<Float>(0, 0, 0, 1))
+        let attr = ExcalidrawTypography.attributedString(
+            text: sampleText,
+            fontFamily: session.fontFamily,
+            fontSize: scaledFontSize,
+            color: dummyColor,
+            textAlign: session.textAlign.rawValue,
+            lineHeightMultiplier: 1.25
+        )
+
+        if let bounds = session.containerBounds, let containerType = session.containerType {
+            let padding = WorkspaceViewModel.containerInnerPadding(for: containerType, bounds: bounds)
+            let innerSceneW = max(bounds.width - padding.padX * 2.0, 20.0)
+            let innerSceneH = max(bounds.height - padding.padY * 2.0, 16.0)
+            let screenW = max(innerSceneW * zoom, 32.0)
+            let measured = ExcalidrawTypography.measure(attributedString: attr, maxWidth: screenW)
+            let screenH = max(innerSceneH * zoom, measured.height + lineHeight * 0.4, lineHeight * 1.4)
+            let center = camera.sceneToScreen(CGPoint(x: bounds.midX, y: bounds.midY))
+            return OverlayGeometry(
+                center: center,
+                size: CGSize(width: screenW, height: screenH),
+                centerVertically: true,
+                drawsArrowPill: false
+            )
+        }
+
+        if session.containerElementID != nil {
+            // Arrow / line midpoint label
+            let measured = ExcalidrawTypography.measure(attributedString: attr, maxWidth: nil)
+            let screenW = max(measured.width + 28.0, 96.0)
+            let screenH = max(measured.height + 10.0, lineHeight * 1.4)
+            let center = camera.sceneToScreen(session.scenePoint)
+            return OverlayGeometry(
+                center: center,
+                size: CGSize(width: screenW, height: screenH),
+                centerVertically: true,
+                drawsArrowPill: true
+            )
+        }
+
+        // Standalone canvas text anchored at top-left `scenePoint`
+        let measured = ExcalidrawTypography.measure(attributedString: attr, maxWidth: nil)
+        let screenW = max(measured.width + 32.0, 140.0)
+        let screenH = max(measured.height + lineHeight * 0.6, lineHeight * 1.6)
+        let origin = camera.sceneToScreen(session.scenePoint)
+        return OverlayGeometry(
+            center: CGPoint(x: origin.x + screenW * 0.5, y: origin.y + screenH * 0.5),
+            size: CGSize(width: screenW, height: screenH),
+            centerVertically: false,
+            drawsArrowPill: false
+        )
+    }
+}
+
+#if canImport(AppKit)
+
+private final class ExcalidrawDirectNSTextView: NSTextView {
+    var onCommit: (() -> Void)?
+    var shouldCenterVertically: Bool = true
+
+    override func cancelOperation(_ sender: Any?) {
+        onCommit?()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        // Escape (53) or Cmd+Return commits and exits inline editing (matching web Excalidraw).
+        if event.keyCode == 53 {
+            onCommit?()
+            return
+        }
+        if (event.keyCode == 36 || event.keyCode == 76) && event.modifierFlags.contains(.command) {
+            onCommit?()
+            return
+        }
+        super.keyDown(with: event)
+        updateVerticalCentering()
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        updateVerticalCentering()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateVerticalCentering()
+    }
+
+    func updateVerticalCentering() {
+        guard let layoutManager, let textContainer else { return }
+        layoutManager.ensureLayout(for: textContainer)
+        let usedRect = layoutManager.usedRect(for: textContainer)
+        let fallbackLineH = (font?.ascender ?? 16) - (font?.descender ?? -4) + (font?.leading ?? 4)
+        let contentHeight = max(usedRect.height, fallbackLineH)
+        let insetY: CGFloat = shouldCenterVertically ? max(0, floor((bounds.height - contentHeight) * 0.5)) : 0
+        if abs(textContainerInset.height - insetY) > 0.5 {
+            textContainerInset = NSSize(width: 0, height: insetY)
         }
     }
 }
+
+private struct DirectCanvasTextEditor: NSViewRepresentable {
+    @Binding var text: String
+    let fontFamily: Int
+    let fontSize: CGFloat
+    let textColorHex: String
+    let textAlign: TextAlign
+    let centerVertically: Bool
+    let onCommit: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> ExcalidrawDirectNSTextView {
+        let textView = ExcalidrawDirectNSTextView(frame: .zero)
+        textView.delegate = context.coordinator
+        textView.onCommit = onCommit
+        textView.shouldCenterVertically = centerVertically
+        textView.drawsBackground = false
+        textView.backgroundColor = .clear
+        textView.focusRingType = .none
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.isEditable = true
+        textView.isSelectable = true
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isVerticallyResizable = false
+        textView.isHorizontallyResizable = false
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.heightTracksTextView = false
+        textView.textContainer?.containerSize = NSSize(width: 10_000, height: CGFloat.greatestFiniteMagnitude)
+        applyStyling(to: textView)
+        textView.string = text
+        textView.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+
+        // Take focus cleanly after SwiftUI mounts (winning focus over mouseDown clickCount == 2).
+        DispatchQueue.main.async { [weak textView] in
+            guard let textView else { return }
+            textView.window?.makeFirstResponder(textView)
+            textView.updateVerticalCentering()
+        }
+        return textView
+    }
+
+    func updateNSView(_ textView: ExcalidrawDirectNSTextView, context: Context) {
+        context.coordinator.parent = self
+        textView.onCommit = onCommit
+        textView.shouldCenterVertically = centerVertically
+        applyStyling(to: textView)
+        if textView.string != text {
+            let selection = textView.selectedRange()
+            textView.string = text
+            let maxLoc = (text as NSString).length
+            textView.setSelectedRange(NSRange(location: min(selection.location, maxLoc), length: 0))
+        }
+        textView.updateVerticalCentering()
+    }
+
+    private func applyStyling(to textView: ExcalidrawDirectNSTextView) {
+        let ctFont = ExcalidrawTypography.ctFont(family: fontFamily, size: fontSize)
+        let nsFont = ctFont as NSFont
+        let rgba = ColorParser.parseRGBA(textColorHex) ?? SIMD4<Float>(0.118, 0.118, 0.118, 1.0)
+        let nsColor = NSColor(
+            srgbRed: CGFloat(rgba.x),
+            green: CGFloat(rgba.y),
+            blue: CGFloat(rgba.z),
+            alpha: CGFloat(rgba.w)
+        )
+
+        let paragraph = NSMutableParagraphStyle()
+        let lineHeight = fontSize * 1.25
+        paragraph.minimumLineHeight = lineHeight
+        paragraph.maximumLineHeight = lineHeight
+        paragraph.lineBreakMode = .byWordWrapping
+        switch textAlign {
+        case .center: paragraph.alignment = .center
+        case .right: paragraph.alignment = .right
+        case .left: paragraph.alignment = .left
+        }
+
+        textView.font = nsFont
+        textView.textColor = nsColor
+        textView.insertionPointColor = nsColor
+        textView.alignment = paragraph.alignment
+        textView.defaultParagraphStyle = paragraph
+        textView.typingAttributes = [
+            .font: nsFont,
+            .foregroundColor: nsColor,
+            .paragraphStyle: paragraph,
+        ]
+        if let storage = textView.textStorage, storage.length > 0 {
+            storage.addAttributes(
+                [
+                    .font: nsFont,
+                    .foregroundColor: nsColor,
+                    .paragraphStyle: paragraph,
+                ],
+                range: NSRange(location: 0, length: storage.length)
+            )
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: DirectCanvasTextEditor
+
+        init(_ parent: DirectCanvasTextEditor) {
+            self.parent = parent
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            if parent.text != textView.string {
+                parent.text = textView.string
+            }
+        }
+
+        func textDidEndEditing(_ notification: Notification) {
+            parent.onCommit()
+        }
+    }
+}
+
+#elseif canImport(UIKit)
+
+private final class ExcalidrawDirectUITextView: UITextView {
+    var onCommit: (() -> Void)?
+    var shouldCenterVertically: Bool = true
+
+    override var keyCommands: [UIKeyCommand]? {
+        [
+            UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(handleCommitKey)),
+            UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(handleCommitKey)),
+        ]
+    }
+
+    @objc private func handleCommitKey() {
+        onCommit?()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateVerticalCentering()
+    }
+
+    func updateVerticalCentering() {
+        guard shouldCenterVertically else {
+            contentInset = .zero
+            return
+        }
+        let fittingSize = sizeThatFits(CGSize(width: bounds.width, height: CGFloat.greatestFiniteMagnitude))
+        let topOffset = max(0, floor((bounds.height - fittingSize.height) * 0.5))
+        if abs(contentInset.top - topOffset) > 0.5 {
+            contentInset = UIEdgeInsets(top: topOffset, left: 0, bottom: 0, right: 0)
+        }
+    }
+}
+
+private struct DirectCanvasTextEditor: UIViewRepresentable {
+    @Binding var text: String
+    let fontFamily: Int
+    let fontSize: CGFloat
+    let textColorHex: String
+    let textAlign: TextAlign
+    let centerVertically: Bool
+    let onCommit: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let textView = ExcalidrawDirectUITextView(frame: .zero)
+        textView.delegate = context.coordinator
+        textView.onCommit = onCommit
+        textView.shouldCenterVertically = centerVertically
+        textView.backgroundColor = .clear
+        textView.isScrollEnabled = false
+        textView.textContainerInset = .zero
+        textView.textContainer.lineFragmentPadding = 0
+        textView.autocorrectionType = .default
+        applyStyling(to: textView)
+        textView.text = text
+
+        DispatchQueue.main.async { [weak textView] in
+            guard let textView else { return }
+            textView.becomeFirstResponder()
+            textView.updateVerticalCentering()
+        }
+        return textView
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        context.coordinator.parent = self
+        if let direct = uiView as? ExcalidrawDirectUITextView {
+            direct.onCommit = onCommit
+            direct.shouldCenterVertically = centerVertically
+            applyStyling(to: direct)
+            if direct.text != text {
+                direct.text = text
+            }
+            direct.updateVerticalCentering()
+        }
+    }
+
+    private func applyStyling(to textView: ExcalidrawDirectUITextView) {
+        let ctFont = ExcalidrawTypography.ctFont(family: fontFamily, size: fontSize)
+        let uiFont = ctFont as UIFont
+        let rgba = ColorParser.parseRGBA(textColorHex) ?? SIMD4<Float>(0.118, 0.118, 0.118, 1.0)
+        let uiColor = UIColor(
+            red: CGFloat(rgba.x),
+            green: CGFloat(rgba.y),
+            blue: CGFloat(rgba.z),
+            alpha: CGFloat(rgba.w)
+        )
+        let paragraph = NSMutableParagraphStyle()
+        let lineHeight = fontSize * 1.25
+        paragraph.minimumLineHeight = lineHeight
+        paragraph.maximumLineHeight = lineHeight
+        paragraph.lineBreakMode = .byWordWrapping
+        switch textAlign {
+        case .center: paragraph.alignment = .center
+        case .right: paragraph.alignment = .right
+        case .left: paragraph.alignment = .left
+        }
+
+        textView.font = uiFont
+        textView.textColor = uiColor
+        textView.tintColor = uiColor
+        textView.textAlignment = paragraph.alignment
+        textView.typingAttributes = [
+            .font: uiFont,
+            .foregroundColor: uiColor,
+            .paragraphStyle: paragraph,
+        ]
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: DirectCanvasTextEditor
+
+        init(_ parent: DirectCanvasTextEditor) {
+            self.parent = parent
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            if parent.text != textView.text {
+                parent.text = textView.text ?? ""
+            }
+            if let direct = textView as? ExcalidrawDirectUITextView {
+                direct.updateVerticalCentering()
+            }
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            parent.onCommit()
+        }
+    }
+}
+
+#endif

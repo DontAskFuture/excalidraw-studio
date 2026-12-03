@@ -356,6 +356,68 @@ struct ExcalidrawRendererTests {
         #expect(renderer.cacheHitCount == cachedCount + (cachedCount - 1))
     }
 
+    @Test
+    @MainActor
+    func boundSquareTextCentersAccuratelyAndHidesDuringInlineEditing() throws {
+        let rect = ExcalidrawElement.makeRectangle(
+            id: "square-1",
+            x: 100,
+            y: 120,
+            width: 180,
+            height: 120,
+            strokeColor: "#1e1e1e",
+            backgroundColor: "#a5d8ff",
+            fillStyle: FillStyle.solid.rawValue
+        )
+        let label = ExcalidrawElement.makeText(
+            id: "label-1",
+            text: "API Gateway\nService",
+            x: 100,
+            y: 120,
+            strokeColor: "#1e1e1e",
+            fontSize: 20,
+            fontFamily: 5,
+            textAlign: TextAlign.center.rawValue,
+            verticalAlign: VerticalAlign.middle.rawValue,
+            containerId: "square-1"
+        )
+        let byID = [rect.id: rect, label.id: label]
+        let layout = try #require(Tessellator.resolveTextLayout(for: label, elementsByID: byID))
+        let box = ElementGeometry.boundingBox(of: rect)
+
+        #expect(abs(layout.contentRect.midX - box.midX) < 0.01)
+        #expect(abs(layout.contentRect.midY - box.midY) < 0.01)
+        #expect(layout.textAlign == "center")
+
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let renderer = try #require(MetalCanvasRenderer(device: device))
+        var doc = ExcalidrawDocument.empty()
+        doc.elements = [rect, label]
+
+        // Hide the label while editing in place -> text texture cache stays empty while rect renders.
+        renderer.hiddenElementIDs = [label.id]
+        let tex = try #require(
+            renderer.renderToTexture(
+                document: doc,
+                camera: CanvasCamera(scrollX: 0, scrollY: 0, zoom: 1.0),
+                size: CGSize(width: 400, height: 320),
+                scale: 1.0
+            )
+        )
+        #expect(metalTextureContainsNonWhitePixels(tex))
+        #expect(renderer.textTextureCache.cachedTextCount == 0)
+
+        // Unhide after commit -> bound label rasterizes into the text texture cache.
+        renderer.hiddenElementIDs = []
+        _ = renderer.renderToTexture(
+            document: doc,
+            camera: CanvasCamera(scrollX: 0, scrollY: 0, zoom: 1.0),
+            size: CGSize(width: 400, height: 320),
+            scale: 1.0
+        )
+        #expect(renderer.textTextureCache.cachedTextCount == 1)
+    }
+
     // MARK: - Fixtures & Pixel Inspection Helpers
 
     private func makeRichTestDocument() -> ExcalidrawDocument {

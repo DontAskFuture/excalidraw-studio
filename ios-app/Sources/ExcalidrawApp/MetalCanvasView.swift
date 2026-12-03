@@ -39,20 +39,23 @@ final class CanvasInteractionController {
     private var mode: Mode = .idle
     private var draftElement: ExcalidrawElement?
     private var marqueeRect: CGRect?
+    private var hiddenElementIDs: Set<String> = []
 
     init(sceneStore: SceneStore, renderer: MetalCanvasRenderer?) {
         self.sceneStore = sceneStore
         self.renderer = renderer
     }
 
-    func syncRendererState(gridMode: CanvasGridMode) {
+    func syncRendererState(gridMode: CanvasGridMode, hiddenElementIDs: Set<String> = []) {
+        self.hiddenElementIDs = hiddenElementIDs
         renderer?.gridMode = gridMode
         renderer?.updateScene(
             document: sceneStore.document,
             camera: sceneStore.camera,
             selectedIDs: sceneStore.selectedElementIDs,
             draftElement: draftElement,
-            marqueeRect: marqueeRect
+            marqueeRect: marqueeRect,
+            hiddenElementIDs: hiddenElementIDs
         )
     }
 
@@ -268,8 +271,9 @@ final class CanvasInteractionController {
             let dist = hypot(Double(scenePoint.x - startScenePoint.x), Double(scenePoint.y - startScenePoint.y))
             if dist >= 3.0, let finalDraft = draftElement {
                 commitCreatedShape(finalDraft, startBindingID: startBindingID, endBindingID: finalDraft.endBinding?.elementId)
-            } else if tool == .rectangle || tool == .diamond || tool == .ellipse {
-                // Quick tap creates a neatly sized default shape centered on tap.
+            } else if (tool == .rectangle || tool == .diamond || tool == .ellipse)
+                        && sceneStore.hitTest(at: startScenePoint, tolerance: 8.0) == nil {
+                // Quick tap on empty canvas creates a neatly sized default shape centered on tap.
                 let quickRect = CGRect(x: startScenePoint.x - 60, y: startScenePoint.y - 36, width: 120, height: 72)
                 if let quick = makeDraftElement(
                     tool: tool,
@@ -350,7 +354,8 @@ final class CanvasInteractionController {
             camera: sceneStore.camera,
             selectedIDs: sceneStore.selectedElementIDs,
             draftElement: draftElement,
-            marqueeRect: marqueeRect
+            marqueeRect: marqueeRect,
+            hiddenElementIDs: hiddenElementIDs
         )
     }
 
@@ -393,6 +398,9 @@ final class CanvasInteractionController {
             }
         }
         sceneStore.endInteractiveEdit()
+        // Match web Excalidraw default behavior: return to Select after drawing a shape
+        // so the user can immediately drag, resize, press Return, or double-click to label it.
+        sceneStore.activeTool = .select
     }
 
     private func makeDraftElement(
@@ -806,6 +814,7 @@ final class InteractiveMetalUIView: MTKView, UIGestureRecognizerDelegate, UIPenc
 public struct MetalCanvasView: UIViewRepresentable {
     @ObservedObject public var sceneStore: SceneStore
     public var gridMode: CanvasGridMode
+    public var hiddenElementIDs: Set<String>
     public var applePencilOnlyDrawing: Bool
     public var onViewportSizeChanged: (CGSize) -> Void
     public var onRequestTextEdit: (CGPoint, ExcalidrawElement?) -> Void
@@ -814,6 +823,7 @@ public struct MetalCanvasView: UIViewRepresentable {
     public init(
         sceneStore: SceneStore,
         gridMode: CanvasGridMode = .dots,
+        hiddenElementIDs: Set<String> = [],
         applePencilOnlyDrawing: Bool = true,
         onViewportSizeChanged: @escaping (CGSize) -> Void = { _ in },
         onRequestTextEdit: @escaping (CGPoint, ExcalidrawElement?) -> Void = { _, _ in },
@@ -821,6 +831,7 @@ public struct MetalCanvasView: UIViewRepresentable {
     ) {
         self.sceneStore = sceneStore
         self.gridMode = gridMode
+        self.hiddenElementIDs = hiddenElementIDs
         self.applePencilOnlyDrawing = applePencilOnlyDrawing
         self.onViewportSizeChanged = onViewportSizeChanged
         self.onRequestTextEdit = onRequestTextEdit
@@ -841,7 +852,10 @@ public struct MetalCanvasView: UIViewRepresentable {
         view.onViewportSizeChanged = onViewportSizeChanged
         context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
         context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
-        context.coordinator.interactionController.syncRendererState(gridMode: gridMode)
+        context.coordinator.interactionController.syncRendererState(
+            gridMode: gridMode,
+            hiddenElementIDs: hiddenElementIDs
+        )
         return view
     }
 
@@ -852,7 +866,10 @@ public struct MetalCanvasView: UIViewRepresentable {
         }
         context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
         context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
-        context.coordinator.interactionController.syncRendererState(gridMode: gridMode)
+        context.coordinator.interactionController.syncRendererState(
+            gridMode: gridMode,
+            hiddenElementIDs: hiddenElementIDs
+        )
     }
 
     @MainActor
@@ -955,6 +972,7 @@ final class InteractiveMetalNSView: MTKView {
         window?.makeFirstResponder(self)
         let loc = flippedPoint(from: event)
         if event.clickCount == 2 {
+            interactionController?.handlePointerCancelled()
             interactionController?.handleDoubleTap(viewPoint: loc)
             return
         }
@@ -1080,6 +1098,24 @@ final class InteractiveMetalNSView: MTKView {
             return
         }
 
+        // Return (36) / Keypad Enter (76) edits text inside a selected shape or text element (like web Excalidraw).
+        if event.keyCode == 36 || event.keyCode == 76 {
+            let selected = controller.sceneStore.selectedElements
+            if selected.count == 1, let target = selected.first {
+                switch target.type {
+                case .rectangle, .diamond, .ellipse, .arrow, .line, .text:
+                    let box = ElementGeometry.boundingBox(of: target)
+                    let center = (target.type == .arrow || target.type == .line)
+                        ? Tessellator.polylineMidpoint(of: target)
+                        : CGPoint(x: box.midX, y: box.midY)
+                    controller.onRequestTextEdit?(center, target)
+                    return
+                default:
+                    break
+                }
+            }
+        }
+
         // Backspace (51) / Forward Delete (117) deletes selected elements.
         if event.keyCode == 51 || event.keyCode == 117 {
             if !controller.sceneStore.selectedElementIDs.isEmpty {
@@ -1128,6 +1164,7 @@ final class InteractiveMetalNSView: MTKView {
 public struct MetalCanvasView: NSViewRepresentable {
     @ObservedObject public var sceneStore: SceneStore
     public var gridMode: CanvasGridMode
+    public var hiddenElementIDs: Set<String>
     public var applePencilOnlyDrawing: Bool
     public var onViewportSizeChanged: (CGSize) -> Void
     public var onRequestTextEdit: (CGPoint, ExcalidrawElement?) -> Void
@@ -1136,6 +1173,7 @@ public struct MetalCanvasView: NSViewRepresentable {
     public init(
         sceneStore: SceneStore,
         gridMode: CanvasGridMode = .dots,
+        hiddenElementIDs: Set<String> = [],
         applePencilOnlyDrawing: Bool = true,
         onViewportSizeChanged: @escaping (CGSize) -> Void = { _ in },
         onRequestTextEdit: @escaping (CGPoint, ExcalidrawElement?) -> Void = { _, _ in },
@@ -1143,6 +1181,7 @@ public struct MetalCanvasView: NSViewRepresentable {
     ) {
         self.sceneStore = sceneStore
         self.gridMode = gridMode
+        self.hiddenElementIDs = hiddenElementIDs
         self.applePencilOnlyDrawing = applePencilOnlyDrawing
         self.onViewportSizeChanged = onViewportSizeChanged
         self.onRequestTextEdit = onRequestTextEdit
@@ -1162,7 +1201,10 @@ public struct MetalCanvasView: NSViewRepresentable {
         view.onViewportSizeChanged = onViewportSizeChanged
         context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
         context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
-        context.coordinator.interactionController.syncRendererState(gridMode: gridMode)
+        context.coordinator.interactionController.syncRendererState(
+            gridMode: gridMode,
+            hiddenElementIDs: hiddenElementIDs
+        )
         return view
     }
 
@@ -1172,7 +1214,10 @@ public struct MetalCanvasView: NSViewRepresentable {
         }
         context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
         context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
-        context.coordinator.interactionController.syncRendererState(gridMode: gridMode)
+        context.coordinator.interactionController.syncRendererState(
+            gridMode: gridMode,
+            hiddenElementIDs: hiddenElementIDs
+        )
     }
 
     @MainActor

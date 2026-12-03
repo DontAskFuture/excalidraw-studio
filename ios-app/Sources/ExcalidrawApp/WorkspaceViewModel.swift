@@ -65,24 +65,42 @@ public struct InlineTextEditSession: Identifiable, Equatable, Sendable {
     public let id: UUID
     public var textElementID: String?
     public var containerElementID: String?
+    public var containerBounds: CGRect?
+    public var containerType: ElementType?
+    public var containerAngle: Double
     public var scenePoint: CGPoint
     public var text: String
     public var fontSize: Double
+    public var fontFamily: Int
+    public var textColorHex: String
+    public var textAlign: TextAlign
 
     public init(
         id: UUID = UUID(),
         textElementID: String? = nil,
         containerElementID: String? = nil,
+        containerBounds: CGRect? = nil,
+        containerType: ElementType? = nil,
+        containerAngle: Double = 0,
         scenePoint: CGPoint,
         text: String = "",
-        fontSize: Double = 20.0
+        fontSize: Double = 20.0,
+        fontFamily: Int = 5,
+        textColorHex: String = "#1e1e1e",
+        textAlign: TextAlign = .left
     ) {
         self.id = id
         self.textElementID = textElementID
         self.containerElementID = containerElementID
+        self.containerBounds = containerBounds
+        self.containerType = containerType
+        self.containerAngle = containerAngle
         self.scenePoint = scenePoint
         self.text = text
         self.fontSize = fontSize
+        self.fontFamily = fontFamily
+        self.textColorHex = textColorHex
+        self.textAlign = textAlign
     }
 }
 
@@ -818,55 +836,121 @@ public final class WorkspaceViewModel: ObservableObject {
 
     // MARK: Inline Text Editing
 
+    private static func isTextContainer(_ type: ElementType) -> Bool {
+        type == .rectangle || type == .diamond || type == .ellipse || type == .arrow || type == .line
+    }
+
+    /// Computes horizontal & vertical inner text padding matching `Tessellator.resolveTextLayout`.
+    static func containerInnerPadding(for type: ElementType, bounds: CGRect) -> (padX: CGFloat, padY: CGFloat) {
+        switch type {
+        case .diamond:
+            return (max(bounds.width * 0.22, 8), max(bounds.height * 0.22, 6))
+        case .ellipse:
+            return (max(bounds.width * 0.14, 8), max(bounds.height * 0.14, 6))
+        default:
+            return (min(10, bounds.width * 0.15), min(8, bounds.height * 0.15))
+        }
+    }
+
     public func beginTextEdit(at scenePoint: CGPoint, targetElement: ExcalidrawElement? = nil) {
+        // Commit any active text edit cleanly before starting another.
+        if inlineTextSession != nil {
+            commitInlineTextEdit()
+        }
+
         if let target = targetElement {
             if target.type == .text {
+                if let cid = target.containerId,
+                   let container = sceneStore.document.element(withID: cid),
+                   !container.isDeleted {
+                    startContainerTextEdit(container: container, existingLabel: target)
+                    return
+                }
+                sceneStore.selectElement(id: target.id, additive: false)
                 inlineTextSession = InlineTextEditSession(
                     textElementID: target.id,
-                    containerElementID: target.containerId,
+                    containerElementID: nil,
+                    containerBounds: nil,
+                    containerType: nil,
+                    containerAngle: target.angle,
                     scenePoint: CGPoint(x: target.x, y: target.y),
                     text: target.text ?? "",
-                    fontSize: target.fontSize ?? sceneStore.activeFontSize
+                    fontSize: target.fontSize ?? sceneStore.activeFontSize,
+                    fontFamily: target.fontFamily ?? 5,
+                    textColorHex: target.strokeColor,
+                    textAlign: TextAlign(rawValue: (target.textAlign ?? "left").lowercased()) ?? .left
                 )
                 return
             }
 
-            // Check if the tapped container shape already has a bound text label.
-            if let existingLabel = sceneStore.document.activeElements.first(where: {
-                $0.type == .text && $0.containerId == target.id
-            }) {
-                let box = ElementGeometry.boundingBox(of: target)
-                inlineTextSession = InlineTextEditSession(
-                    textElementID: existingLabel.id,
-                    containerElementID: target.id,
-                    scenePoint: CGPoint(x: box.midX, y: box.midY),
-                    text: existingLabel.text ?? "",
-                    fontSize: existingLabel.fontSize ?? sceneStore.activeFontSize
-                )
-                return
-            }
-
-            // Otherwise start a new bound label centered inside the shape.
-            if target.type == .rectangle || target.type == .diamond || target.type == .ellipse {
-                let box = ElementGeometry.boundingBox(of: target)
-                inlineTextSession = InlineTextEditSession(
-                    textElementID: nil,
-                    containerElementID: target.id,
-                    scenePoint: CGPoint(x: box.midX, y: box.midY),
-                    text: "",
-                    fontSize: sceneStore.activeFontSize
-                )
+            if Self.isTextContainer(target.type) {
+                let existingLabel = sceneStore.document.activeElements.first(where: {
+                    $0.type == .text && $0.containerId == target.id
+                })
+                startContainerTextEdit(container: target, existingLabel: existingLabel)
                 return
             }
         }
 
+        sceneStore.clearSelection()
         inlineTextSession = InlineTextEditSession(
             textElementID: nil,
             containerElementID: nil,
+            containerBounds: nil,
+            containerType: nil,
+            containerAngle: 0,
             scenePoint: scenePoint,
             text: "",
-            fontSize: sceneStore.activeFontSize
+            fontSize: sceneStore.activeFontSize,
+            fontFamily: 5,
+            textColorHex: sceneStore.activeStrokeColor,
+            textAlign: .left
         )
+    }
+
+    private func startContainerTextEdit(
+        container: ExcalidrawElement,
+        existingLabel: ExcalidrawElement?
+    ) {
+        sceneStore.selectElement(id: container.id, additive: false)
+        let isLinear = container.type == .arrow || container.type == .line
+        let box = ElementGeometry.boundingBox(of: container)
+        let center = isLinear
+            ? Tessellator.polylineMidpoint(of: container)
+            : CGPoint(x: box.midX, y: box.midY)
+
+        inlineTextSession = InlineTextEditSession(
+            textElementID: existingLabel?.id,
+            containerElementID: container.id,
+            containerBounds: isLinear ? nil : box,
+            containerType: container.type,
+            containerAngle: isLinear ? 0 : container.angle,
+            scenePoint: center,
+            text: existingLabel?.text ?? "",
+            fontSize: existingLabel?.fontSize ?? sceneStore.activeFontSize,
+            fontFamily: existingLabel?.fontFamily ?? 5,
+            textColorHex: existingLabel?.strokeColor ?? container.strokeColor,
+            textAlign: .center
+        )
+    }
+
+    private static func measureTextAccurate(
+        _ text: String,
+        fontFamily: Int,
+        fontSize: Double,
+        textAlign: TextAlign,
+        maxWidth: CGFloat?
+    ) -> CGSize {
+        let cgColor = ColorParser.cgColor(from: SIMD4<Float>(0, 0, 0, 1))
+        let attr = ExcalidrawTypography.attributedString(
+            text: text,
+            fontFamily: fontFamily,
+            fontSize: CGFloat(max(fontSize, 4.0)),
+            color: cgColor,
+            textAlign: textAlign.rawValue,
+            lineHeightMultiplier: 1.25
+        )
+        return ExcalidrawTypography.measure(attributedString: attr, maxWidth: maxWidth)
     }
 
     public func commitInlineTextEdit() {
@@ -878,23 +962,69 @@ public final class WorkspaceViewModel: ObservableObject {
         if let existingID = session.textElementID {
             if trimmed.isEmpty {
                 sceneStore.deleteElements(ids: [existingID])
+                scheduleDebouncedAutosave()
                 return
             }
-            let measured = ExcalidrawElement.estimateTextSize(text: session.text, fontSize: session.fontSize)
+
+            if let cid = session.containerElementID,
+               let container = sceneStore.document.element(withID: cid),
+               !container.isDeleted {
+                let isLinear = container.type == .arrow || container.type == .line
+                var box = ElementGeometry.boundingBox(of: container)
+                let padding = Self.containerInnerPadding(for: container.type, bounds: box)
+                let wrapWidth: CGFloat? = isLinear ? nil : max(box.width - padding.padX * 2.0, 16.0)
+                let measured = Self.measureTextAccurate(
+                    session.text,
+                    fontFamily: session.fontFamily,
+                    fontSize: session.fontSize,
+                    textAlign: .center,
+                    maxWidth: wrapWidth
+                )
+
+                sceneStore.beginInteractiveEdit()
+                if !isLinear {
+                    let requiredH = ceil(measured.height + padding.padY * 2.0)
+                    if requiredH > box.height {
+                        box = CGRect(x: box.minX, y: box.minY, width: box.width, height: requiredH)
+                        sceneStore.resizeElement(id: cid, newBounds: box, recordHistory: false)
+                    }
+                }
+                let center = isLinear
+                    ? Tessellator.polylineMidpoint(of: container)
+                    : CGPoint(x: box.midX, y: box.midY)
+                sceneStore.mutateElement(id: existingID, recordHistory: false) { el in
+                    el.text = session.text
+                    el.originalText = session.text
+                    el.fontSize = session.fontSize
+                    el.fontFamily = session.fontFamily
+                    el.textAlign = TextAlign.center.rawValue
+                    el.verticalAlign = VerticalAlign.middle.rawValue
+                    el.width = Double(measured.width)
+                    el.height = Double(measured.height)
+                    el.x = Double(center.x) - el.width * 0.5
+                    el.y = Double(center.y) - el.height * 0.5
+                }
+                sceneStore.endInteractiveEdit()
+                scheduleDebouncedAutosave()
+                return
+            }
+
+            let measured = Self.measureTextAccurate(
+                session.text,
+                fontFamily: session.fontFamily,
+                fontSize: session.fontSize,
+                textAlign: session.textAlign,
+                maxWidth: nil
+            )
             sceneStore.mutateElement(id: existingID) { el in
                 el.text = session.text
                 el.originalText = session.text
                 el.fontSize = session.fontSize
+                el.fontFamily = session.fontFamily
                 el.width = Double(measured.width)
                 el.height = Double(measured.height)
-                if let cid = el.containerId,
-                   let container = sceneStore.document.element(withID: cid),
-                   !container.isDeleted {
-                    let box = ElementGeometry.boundingBox(of: container)
-                    el.x = Double(box.midX) - el.width * 0.5
-                    el.y = Double(box.midY) - el.height * 0.5
-                }
             }
+            scheduleDebouncedAutosave()
             return
         }
 
@@ -903,38 +1033,76 @@ public final class WorkspaceViewModel: ObservableObject {
         if let containerID = session.containerElementID,
            let container = sceneStore.document.element(withID: containerID),
            !container.isDeleted {
-            let box = ElementGeometry.boundingBox(of: container)
-            let measured = ExcalidrawElement.estimateTextSize(text: session.text, fontSize: session.fontSize)
+            let isLinear = container.type == .arrow || container.type == .line
+            var box = ElementGeometry.boundingBox(of: container)
+            let padding = Self.containerInnerPadding(for: container.type, bounds: box)
+            let wrapWidth: CGFloat? = isLinear ? nil : max(box.width - padding.padX * 2.0, 16.0)
+            let measured = Self.measureTextAccurate(
+                session.text,
+                fontFamily: session.fontFamily,
+                fontSize: session.fontSize,
+                textAlign: .center,
+                maxWidth: wrapWidth
+            )
+
+            sceneStore.beginInteractiveEdit()
+            if !isLinear {
+                let requiredH = ceil(measured.height + padding.padY * 2.0)
+                if requiredH > box.height {
+                    box = CGRect(x: box.minX, y: box.minY, width: box.width, height: requiredH)
+                    sceneStore.resizeElement(id: containerID, newBounds: box, recordHistory: false)
+                }
+            }
+
+            let center = isLinear
+                ? Tessellator.polylineMidpoint(of: container)
+                : CGPoint(x: box.midX, y: box.midY)
             let label = ExcalidrawElement.makeText(
                 text: session.text,
-                x: Double(box.midX) - Double(measured.width) * 0.5,
-                y: Double(box.midY) - Double(measured.height) * 0.5,
+                x: Double(center.x) - Double(measured.width) * 0.5,
+                y: Double(center.y) - Double(measured.height) * 0.5,
                 width: Double(measured.width),
                 height: Double(measured.height),
-                strokeColor: container.strokeColor,
+                strokeColor: session.textColorHex,
                 fontSize: session.fontSize,
+                fontFamily: session.fontFamily,
                 textAlign: TextAlign.center.rawValue,
                 verticalAlign: VerticalAlign.middle.rawValue,
                 containerId: containerID
             )
-            sceneStore.beginInteractiveEdit()
             sceneStore.addElement(label, select: false, recordHistory: false)
             sceneStore.mutateElement(id: containerID, recordHistory: false) { el in
                 var bound = el.boundElements ?? []
-                bound.append(BoundElement(id: label.id, type: "text"))
-                el.boundElements = bound
+                if !bound.contains(where: { $0.id == label.id }) {
+                    bound.append(BoundElement(id: label.id, type: "text"))
+                    el.boundElements = bound
+                }
             }
+            sceneStore.selectElement(id: containerID, additive: false)
             sceneStore.endInteractiveEdit()
+            scheduleDebouncedAutosave()
         } else {
+            let measured = Self.measureTextAccurate(
+                session.text,
+                fontFamily: session.fontFamily,
+                fontSize: session.fontSize,
+                textAlign: session.textAlign,
+                maxWidth: nil
+            )
             let textEl = ExcalidrawElement.makeText(
                 text: session.text,
                 x: Double(session.scenePoint.x),
                 y: Double(session.scenePoint.y),
-                strokeColor: sceneStore.activeStrokeColor,
+                width: Double(measured.width),
+                height: Double(measured.height),
+                strokeColor: session.textColorHex,
                 fontSize: session.fontSize,
+                fontFamily: session.fontFamily,
+                textAlign: session.textAlign.rawValue,
                 opacity: sceneStore.activeOpacity
             )
             sceneStore.addElement(textEl, select: true)
+            scheduleDebouncedAutosave()
         }
     }
 
