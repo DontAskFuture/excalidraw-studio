@@ -4,6 +4,7 @@ import ExcalidrawRenderer
 import Foundation
 import ImageIO
 import Metal
+import MetalKit
 import simd
 import Testing
 
@@ -452,6 +453,135 @@ struct ExcalidrawRendererTests {
         // Zero re-tessellations or MTLBuffer allocations occurred across all 10 drag frames.
         #expect(renderer.cacheMissCount == missesAfterWarm)
         #expect(renderer.cacheHitCount == cachedCount * 10)
+    }
+
+    @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+    @MainActor
+    func r8UnormGlyphMaskColorReuseAndByteBudgetLRU() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let cache = TextTextureCache(device: device, maxTextEntries: 256, maxTextBytes: 64 * 1024)
+
+        // 1. Single-channel .r8Unorm format (1 byte/px instead of 4 bytes/px RGBA8) and color-independent key reuse.
+        let t1 = try #require(
+            cache.textureForText(
+                "Zero-Copy Metal Text",
+                fontFamily: 5,
+                fontSize: 20,
+                colorHex: "#1971c2",
+                textAlign: "center",
+                maxWidth: nil,
+                rasterScale: 2.0
+            )
+        )
+        #expect(t1.texture.pixelFormat == .r8Unorm)
+        #expect(cache.cachedTextCount == 1)
+        let bytesForOne = cache.currentTextBytes
+        #expect(bytesForOne == t1.texture.width * t1.texture.height)
+
+        let t2 = try #require(
+            cache.textureForText(
+                "Zero-Copy Metal Text",
+                fontFamily: 5,
+                fontSize: 20,
+                colorHex: "#e03131",
+                textAlign: "center",
+                maxWidth: nil,
+                rasterScale: 2.0
+            )
+        )
+        #expect(cache.cachedTextCount == 1)
+        #expect(t1.texture === t2.texture)
+
+        // 2. Byte-budget LRU eviction strictly caps resident glyph bytes <= maxTextBytes.
+        for i in 0..<25 {
+            _ = cache.textureForText(
+                "Label Number \(i) With Distinct Glyphs",
+                fontFamily: 2,
+                fontSize: 22,
+                colorHex: "#1e1e1e",
+                textAlign: "left",
+                maxWidth: nil,
+                rasterScale: 2.0
+            )
+        }
+        #expect(cache.currentTextBytes <= cache.maxTextBytes)
+        #expect(cache.cachedTextCount >= 1)
+        #expect(cache.cachedTextCount < 10)
+    }
+
+    @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+    @MainActor
+    func onDemandMTKViewBatchedArenaIncrementalFreedrawAndVolatilePurge() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let renderer = try #require(MetalCanvasRenderer(device: device))
+
+        // 1. Demand-driven MTKView starts paused (0% idle CPU) and promotes to 120Hz only while interactive.
+        let mtkView = MTKView(frame: CGRect(x: 0, y: 0, width: 400, height: 300), device: device)
+        renderer.configure(mtkView: mtkView, preferredFramesPerSecond: 120)
+        #expect(mtkView.isPaused == true)
+        #expect(mtkView.enableSetNeedsDisplay == true)
+        #expect(renderer.isInteractiveLoopActive == false)
+
+        renderer.setInteractiveRendering(true)
+        #expect(mtkView.isPaused == false)
+        #expect(mtkView.enableSetNeedsDisplay == false)
+        #expect(renderer.isInteractiveLoopActive == true)
+
+        renderer.setInteractiveRendering(false)
+        #expect(mtkView.isPaused == true)
+        #expect(mtkView.enableSetNeedsDisplay == true)
+        #expect(renderer.isInteractiveLoopActive == false)
+
+        // 2. Unified static vector arena + O(1) incremental live freedraw ink render cleanly on GPU.
+        let doc = makeRichTestDocument()
+        let camera = CanvasCamera(scrollX: 0, scrollY: 0, zoom: 1.0)
+        let viewport = CGSize(width: 800, height: 500)
+        _ = try #require(renderer.renderToTexture(document: doc, camera: camera, size: viewport, scale: 1.0))
+        #expect(renderer.staticArenaBufferLength > 0)
+        #expect(renderer.textTextureCache.currentTextBytes > 0)
+
+        renderer.beginLiveFreedraw(
+            at: CGPoint(x: 40, y: 40),
+            pressure: 0.6,
+            strokeColorHex: "#e03131",
+            strokeWidth: 4.0,
+            opacity: 100.0,
+            simulatePressure: true
+        )
+        let initialVerts = renderer.liveFreedrawVertexCount
+        #expect(initialVerts > 0)
+        for step in 1...12 {
+            renderer.appendLiveFreedrawPoint(
+                CGPoint(x: 40.0 + CGFloat(step) * 18.0, y: 40.0 + CGFloat(step) * 9.0),
+                pressure: 0.7,
+                simulatePressure: true
+            )
+        }
+        #expect(renderer.liveFreedrawVertexCount > initialVerts)
+
+        let inkOnlyTex = try #require(
+            renderer.renderToTexture(
+                document: .empty(),
+                camera: camera,
+                size: CGSize(width: 400, height: 260),
+                scale: 1.0
+            )
+        )
+        #expect(metalTextureContainsNonWhitePixels(inkOnlyTex))
+        renderer.clearLiveFreedraw()
+        #expect(renderer.liveFreedrawVertexCount == 0)
+
+        // 3. Volatile purge releases all GPU arenas, cached vertices, and textures immediately.
+        renderer.purgeVolatileMemory()
+        #expect(renderer.staticArenaBufferLength == 0)
+        #expect(renderer.cachedElementCount == 0)
+        #expect(renderer.textTextureCache.currentTextBytes == 0)
+
+        let recoveredTex = try #require(
+            renderer.renderToTexture(document: doc, camera: camera, size: viewport, scale: 1.0)
+        )
+        #expect(metalTextureContainsNonWhitePixels(recoveredTex))
+        #expect(renderer.staticArenaBufferLength > 0)
     }
 
     // MARK: - Fixtures & Pixel Inspection Helpers

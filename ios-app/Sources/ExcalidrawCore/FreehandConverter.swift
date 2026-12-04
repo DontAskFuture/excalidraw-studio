@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import simd
 
 // MARK: - FreehandPoint
 
@@ -156,11 +157,13 @@ public enum FreehandConverter {
             maxY = max(maxY, pt.y)
         }
 
-        let relativePoints: [[Double]] = processed.map { pt in
-            [pt.x - minX, pt.y - minY]
-        }
-        let pressures: [Double] = processed.map { pt in
-            min(max(pt.pressure, 0.0), 1.0)
+        var packed = ContiguousArray<SIMD2<Double>>()
+        packed.reserveCapacity(processed.count)
+        var pressures: [Double] = []
+        pressures.reserveCapacity(processed.count)
+        for pt in processed {
+            packed.append(SIMD2<Double>(pt.x - minX, pt.y - minY))
+            pressures.append(min(max(pt.pressure, 0.0), 1.0))
         }
 
         return ExcalidrawElement(
@@ -180,7 +183,7 @@ public enum FreehandConverter {
             roundness: nil,
             seed: seed,
             boundElements: [],
-            points: relativePoints,
+            packedPoints: packed,
             lastCommittedPoint: nil,
             pressures: pressures,
             simulatePressure: simulatePressure
@@ -189,17 +192,19 @@ public enum FreehandConverter {
 
     /// Converts an Excalidraw `freedraw` (or linear) element back into scene-space `FreehandPoint`s.
     public static func toPoints(from element: ExcalidrawElement) -> [FreehandPoint] {
-        guard let rawPoints = element.points, !rawPoints.isEmpty else { return [] }
+        guard let rawPoints = element.packedPoints, !rawPoints.isEmpty else { return [] }
         let pressures = element.pressures ?? []
-        return rawPoints.enumerated().compactMap { idx, pair in
-            guard pair.count >= 2 else { return nil }
+        var output: [FreehandPoint] = []
+        output.reserveCapacity(rawPoints.count)
+        for (idx, pair) in rawPoints.enumerated() {
             let pressure = idx < pressures.count ? min(max(pressures[idx], 0.0), 1.0) : 0.5
-            return FreehandPoint(
-                x: element.x + pair[0],
-                y: element.y + pair[1],
+            output.append(FreehandPoint(
+                x: element.x + pair.x,
+                y: element.y + pair.y,
                 pressure: pressure,
                 timestamp: Double(idx) / 120.0
-            )
+            ))
         }
+        return output
     }
 }

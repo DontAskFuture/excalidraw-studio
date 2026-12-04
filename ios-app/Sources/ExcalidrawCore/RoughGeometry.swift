@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import simd
 
 // MARK: - Deterministic Seeded PRNG (RoughJS Park-Miller LCG)
 
@@ -107,14 +108,14 @@ public enum ElementGeometry {
     /// Returns the unrotated axis-aligned bounding box of `element` in scene coordinates,
     /// matching `rust-server/src/diagram.rs`'s `element_bbox`.
     public static func boundingBox(of element: ExcalidrawElement) -> CGRect {
-        if let points = element.points, !points.isEmpty {
+        if let points = element.packedPoints, !points.isEmpty {
             var minX = Double.infinity
             var minY = Double.infinity
             var maxX = -Double.infinity
             var maxY = -Double.infinity
-            for pt in points where pt.count >= 2 {
-                let px = element.x + pt[0]
-                let py = element.y + pt[1]
+            for pt in points {
+                let px = element.x + pt.x
+                let py = element.y + pt.y
                 minX = min(minX, px)
                 minY = min(minY, py)
                 maxX = max(maxX, px)
@@ -317,6 +318,9 @@ public enum ElementGeometry {
             return true
 
         case .diamond:
+            let expanded = box.insetBy(dx: -threshold, dy: -threshold)
+            guard expanded.contains(localPoint) else { return false }
+
             let top = CGPoint(x: box.midX, y: box.minY)
             let right = CGPoint(x: box.maxX, y: box.midY)
             let bottom = CGPoint(x: box.midX, y: box.maxY)
@@ -339,24 +343,34 @@ public enum ElementGeometry {
             return false
 
         case .arrow, .line, .freedraw:
-            let rawPoints = element.points ?? [[0, 0], [element.width, element.height]]
-            let scenePts: [CGPoint] = rawPoints.compactMap { pt in
-                guard pt.count >= 2 else { return nil }
-                return CGPoint(x: element.x + pt[0], y: element.y + pt[1])
-            }
-            guard !scenePts.isEmpty else { return false }
-            if scenePts.count == 1 {
-                return hypot(Double(localPoint.x - scenePts[0].x), Double(localPoint.y - scenePts[0].y)) <= threshold
-            }
-            for i in 0..<(scenePts.count - 1) {
-                if distanceToSegment(point: localPoint, start: scenePts[i], end: scenePts[i + 1]) <= threshold {
-                    return true
+            // Fast AABB reject avoids O(P) segment loops & heap allocations on distant strokes.
+            let expanded = box.insetBy(dx: -threshold, dy: -threshold)
+            guard expanded.contains(localPoint) else { return false }
+
+            if let packed = element.packedPoints, !packed.isEmpty {
+                if packed.count == 1 {
+                    let p0 = CGPoint(x: element.x + packed[0].x, y: element.y + packed[0].y)
+                    return hypot(Double(localPoint.x - p0.x), Double(localPoint.y - p0.y)) <= threshold
                 }
+                for i in 0..<(packed.count - 1) {
+                    let a = CGPoint(x: element.x + packed[i].x, y: element.y + packed[i].y)
+                    let b = CGPoint(x: element.x + packed[i + 1].x, y: element.y + packed[i + 1].y)
+                    if distanceToSegment(point: localPoint, start: a, end: b) <= threshold {
+                        return true
+                    }
+                }
+                if element.type == .line && isFilled && packed.count >= 3 {
+                    let poly = packed.map { CGPoint(x: element.x + $0.x, y: element.y + $0.y) }
+                    if pointInPolygon(localPoint, polygon: poly) {
+                        return true
+                    }
+                }
+                return false
             }
-            if element.type == .line && isFilled && scenePts.count >= 3 && pointInPolygon(localPoint, polygon: scenePts) {
-                return true
-            }
-            return false
+
+            let a = CGPoint(x: element.x, y: element.y)
+            let b = CGPoint(x: element.x + element.width, y: element.y + element.height)
+            return distanceToSegment(point: localPoint, start: a, end: b) <= threshold
         }
     }
 
@@ -392,6 +406,158 @@ public enum ElementGeometry {
             j = i
         }
         return inside
+    }
+}
+
+// MARK: - SpatialElementIndex (Uniform Grid Hash for O(1) Hit Testing & Marquee Queries)
+
+/// Uniform 2D spatial hash grid indexing active elements and their rotated AABBs in z-order.
+public struct SpatialElementIndex: Sendable {
+    private struct CellKey: Hashable, Sendable {
+        let cx: Int
+        let cy: Int
+    }
+
+    public let cellSize: CGFloat
+    public let activeElements: [ExcalidrawElement]
+    public let rotatedBounds: [CGRect]
+    public let elementsByID: [String: ExcalidrawElement]
+    private let cells: [CellKey: [Int]]
+
+    public init(elements: [ExcalidrawElement], cellSize: CGFloat = 256.0) {
+        let safeCell = max(cellSize, 32.0)
+        self.cellSize = safeCell
+
+        var active: [ExcalidrawElement] = []
+        active.reserveCapacity(elements.count)
+        for el in elements where !el.isDeleted {
+            active.append(el)
+        }
+        self.activeElements = active
+
+        var bounds: [CGRect] = []
+        bounds.reserveCapacity(active.count)
+        var byID: [String: ExcalidrawElement] = [:]
+        byID.reserveCapacity(active.count)
+        var grid: [CellKey: [Int]] = [:]
+
+        let invCell = 1.0 / safeCell
+        for (idx, el) in active.enumerated() {
+            byID[el.id] = el
+            let pad = CGFloat(max(el.strokeWidth * 0.5 + 6.0, 8.0))
+            let box = ElementGeometry.rotatedBoundingBox(of: el)
+            bounds.append(box)
+
+            let padded = box.insetBy(dx: -pad, dy: -pad)
+            guard padded.minX.isFinite, padded.minY.isFinite, padded.maxX.isFinite, padded.maxY.isFinite else {
+                continue
+            }
+            let minCX = Int(floor(padded.minX * invCell))
+            let maxCX = Int(floor(padded.maxX * invCell))
+            let minCY = Int(floor(padded.minY * invCell))
+            let maxCY = Int(floor(padded.maxY * invCell))
+
+            // Cap cell span per giant background frame so pathological sizes stay O(1).
+            if (maxCX - minCX + 1) * (maxCY - minCY + 1) <= 256 {
+                for cy in minCY...maxCY {
+                    for cx in minCX...maxCX {
+                        grid[CellKey(cx: cx, cy: cy), default: []].append(idx)
+                    }
+                }
+            } else {
+                for idxKey in [CellKey(cx: Int.min, cy: Int.min)] {
+                    grid[idxKey, default: []].append(idx)
+                }
+            }
+        }
+
+        self.rotatedBounds = bounds
+        self.elementsByID = byID
+        self.cells = grid
+    }
+
+    /// Hit-tests the topmost active element at `point` in `O(1)` average time using the spatial grid.
+    public func hitTestTopElement(at point: CGPoint, tolerance: Double = 8.0) -> ExcalidrawElement? {
+        guard !activeElements.isEmpty else { return nil }
+        let tol = CGFloat(max(tolerance, 0))
+        let invCell = 1.0 / cellSize
+        let minCX = Int(floor((point.x - tol) * invCell))
+        let maxCX = Int(floor((point.x + tol) * invCell))
+        let minCY = Int(floor((point.y - tol) * invCell))
+        let maxCY = Int(floor((point.y + tol) * invCell))
+
+        var candidateIndices: [Int] = []
+        if let oversized = cells[CellKey(cx: Int.min, cy: Int.min)] {
+            candidateIndices.append(contentsOf: oversized)
+        }
+        for cy in minCY...maxCY {
+            for cx in minCX...maxCX {
+                if let bucket = cells[CellKey(cx: cx, cy: cy)] {
+                    candidateIndices.append(contentsOf: bucket)
+                }
+            }
+        }
+        guard !candidateIndices.isEmpty else { return nil }
+
+        // Sort descending by z-order index and deduplicate adjacent indices.
+        if candidateIndices.count > 1 {
+            candidateIndices.sort(by: >)
+        }
+        var lastTested = -1
+        for idx in candidateIndices {
+            if idx == lastTested { continue }
+            lastTested = idx
+            let box = rotatedBounds[idx].insetBy(dx: -tol - 6.0, dy: -tol - 6.0)
+            guard box.contains(point) else { continue }
+            if ElementGeometry.hitTest(point: point, element: activeElements[idx], tolerance: tolerance) {
+                return activeElements[idx]
+            }
+        }
+        return nil
+    }
+
+    /// Returns all top-level (`containerId == nil`) active element IDs whose rotated AABB intersects `rect`.
+    public func topLevelElementIDs(intersecting rect: CGRect) -> Set<String> {
+        let normalized = rect.standardized
+        guard !activeElements.isEmpty, normalized.width >= 0, normalized.height >= 0 else { return [] }
+
+        let invCell = 1.0 / cellSize
+        let minCX = Int(floor(normalized.minX * invCell))
+        let maxCX = Int(floor(normalized.maxX * invCell))
+        let minCY = Int(floor(normalized.minY * invCell))
+        let maxCY = Int(floor(normalized.maxY * invCell))
+        let spanCount = (maxCX - minCX + 1) * (maxCY - minCY + 1)
+
+        var matched: Set<String> = []
+        if spanCount > 64 || spanCount > activeElements.count {
+            for (idx, el) in activeElements.enumerated() where el.containerId == nil {
+                if normalized.intersects(rotatedBounds[idx]) {
+                    matched.insert(el.id)
+                }
+            }
+            return matched
+        }
+
+        if let oversized = cells[CellKey(cx: Int.min, cy: Int.min)] {
+            for idx in oversized {
+                let el = activeElements[idx]
+                if el.containerId == nil && normalized.intersects(rotatedBounds[idx]) {
+                    matched.insert(el.id)
+                }
+            }
+        }
+        for cy in minCY...maxCY {
+            for cx in minCX...maxCX {
+                guard let bucket = cells[CellKey(cx: cx, cy: cy)] else { continue }
+                for idx in bucket {
+                    let el = activeElements[idx]
+                    if el.containerId == nil && normalized.intersects(rotatedBounds[idx]) {
+                        matched.insert(el.id)
+                    }
+                }
+            }
+        }
+        return matched
     }
 }
 
@@ -666,10 +832,14 @@ public enum RoughGenerator {
         withArrowheads: Bool,
         rng: inout SeededRNG
     ) -> [SketchPrimitive] {
-        let raw = el.points ?? [[0, 0], [el.width, el.height]]
-        let scenePts: [SketchPoint] = raw.compactMap { pair in
-            guard pair.count >= 2 else { return nil }
-            return SketchPoint(x: el.x + pair[0], y: el.y + pair[1])
+        let scenePts: [SketchPoint]
+        if let packed = el.packedPoints, !packed.isEmpty {
+            scenePts = packed.map { SketchPoint(x: el.x + $0.x, y: el.y + $0.y) }
+        } else {
+            scenePts = [
+                SketchPoint(x: el.x, y: el.y),
+                SketchPoint(x: el.x + el.width, y: el.y + el.height)
+            ]
         }
         guard scenePts.count >= 2 else { return [] }
 
@@ -873,11 +1043,8 @@ public enum RoughGenerator {
     // MARK: Freedraw
 
     private static func generateFreedraw(_ el: ExcalidrawElement) -> [SketchPrimitive] {
-        guard let rawPoints = el.points, !rawPoints.isEmpty else { return [] }
-        let scenePts: [SketchPoint] = rawPoints.compactMap { pair in
-            guard pair.count >= 2 else { return nil }
-            return SketchPoint(x: el.x + pair[0], y: el.y + pair[1])
-        }
+        guard let packed = el.packedPoints, !packed.isEmpty else { return [] }
+        let scenePts: [SketchPoint] = packed.map { SketchPoint(x: el.x + $0.x, y: el.y + $0.y) }
         guard !scenePts.isEmpty else { return [] }
 
         let baseWidth = max(1.0, el.strokeWidth * 1.8)

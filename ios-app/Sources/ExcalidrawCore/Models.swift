@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import simd
 
 // MARK: - Dynamic Coding Key
 
@@ -389,7 +390,28 @@ public struct ExcalidrawElement: Codable, Equatable, Hashable, Identifiable, Sen
     public var lineHeight: Double?
 
     // Linear / arrow / freedraw properties
-    public var points: [[Double]]?
+    /// Contiguous packed 2D coordinate storage avoiding per-point heap `[Double]` allocations.
+    public var packedPoints: ContiguousArray<SIMD2<Double>>?
+
+    /// Backwards-compatible `[[Double]]` view backed by `packedPoints`.
+    public var points: [[Double]]? {
+        get {
+            guard let packedPoints else { return nil }
+            return packedPoints.map { [$0.x, $0.y] }
+        }
+        set {
+            guard let newValue else {
+                packedPoints = nil
+                return
+            }
+            var contig = ContiguousArray<SIMD2<Double>>()
+            contig.reserveCapacity(newValue.count)
+            for pair in newValue where pair.count >= 2 {
+                contig.append(SIMD2<Double>(pair[0], pair[1]))
+            }
+            packedPoints = contig
+        }
+    }
     public var lastCommittedPoint: [Double]?
     public var startBinding: ElementBinding?
     public var endBinding: ElementBinding?
@@ -460,6 +482,7 @@ public struct ExcalidrawElement: Codable, Equatable, Hashable, Identifiable, Sen
         autoResize: Bool? = nil,
         lineHeight: Double? = nil,
         points: [[Double]]? = nil,
+        packedPoints: ContiguousArray<SIMD2<Double>>? = nil,
         lastCommittedPoint: [Double]? = nil,
         startBinding: ElementBinding? = nil,
         endBinding: ElementBinding? = nil,
@@ -510,7 +533,18 @@ public struct ExcalidrawElement: Codable, Equatable, Hashable, Identifiable, Sen
         self.originalText = originalText
         self.autoResize = autoResize
         self.lineHeight = lineHeight
-        self.points = points
+        if let packedPoints {
+            self.packedPoints = packedPoints
+        } else if let points {
+            var contig = ContiguousArray<SIMD2<Double>>()
+            contig.reserveCapacity(points.count)
+            for pair in points where pair.count >= 2 {
+                contig.append(SIMD2<Double>(pair[0], pair[1]))
+            }
+            self.packedPoints = contig
+        } else {
+            self.packedPoints = nil
+        }
         self.lastCommittedPoint = lastCommittedPoint
         self.startBinding = startBinding
         self.endBinding = endBinding
@@ -884,7 +918,29 @@ public struct ExcalidrawElement: Codable, Equatable, Hashable, Identifiable, Sen
         self.autoResize = try c.decodeIfPresent(Bool.self, forKey: DynamicCodingKey("autoResize"))
         self.lineHeight = try c.decodeIfPresent(Double.self, forKey: DynamicCodingKey("lineHeight"))
 
-        self.points = try c.decodeIfPresent([[Double]].self, forKey: DynamicCodingKey("points"))
+        if c.contains(DynamicCodingKey("points")),
+           (try? c.decodeNil(forKey: DynamicCodingKey("points"))) != true,
+           var ptsArray = try? c.nestedUnkeyedContainer(forKey: DynamicCodingKey("points")) {
+            var contig = ContiguousArray<SIMD2<Double>>()
+            if let count = ptsArray.count {
+                contig.reserveCapacity(count)
+            }
+            while !ptsArray.isAtEnd {
+                if var pair = try? ptsArray.nestedUnkeyedContainer(),
+                   let px = try? pair.decode(Double.self),
+                   let py = try? pair.decode(Double.self) {
+                    while !pair.isAtEnd {
+                        _ = try? pair.decode(JSONValue.self)
+                    }
+                    contig.append(SIMD2<Double>(px, py))
+                } else {
+                    _ = try? ptsArray.decode(JSONValue.self)
+                }
+            }
+            self.packedPoints = contig
+        } else {
+            self.packedPoints = nil
+        }
         self.lastCommittedPoint = try c.decodeIfPresent([Double].self, forKey: DynamicCodingKey("lastCommittedPoint"))
         self.startBinding = try c.decodeIfPresent(ElementBinding.self, forKey: DynamicCodingKey("startBinding"))
         self.endBinding = try c.decodeIfPresent(ElementBinding.self, forKey: DynamicCodingKey("endBinding"))
@@ -976,8 +1032,15 @@ public struct ExcalidrawElement: Codable, Equatable, Hashable, Identifiable, Sen
         }
 
         // Linear / arrow / freedraw fields
-        if type == .arrow || type == .line || type == .freedraw || points != nil {
-            try c.encodeIfPresent(points, forKey: DynamicCodingKey("points"))
+        if type == .arrow || type == .line || type == .freedraw || packedPoints != nil {
+            if let packedPoints {
+                var outer = c.nestedUnkeyedContainer(forKey: DynamicCodingKey("points"))
+                for pt in packedPoints {
+                    var pair = outer.nestedUnkeyedContainer()
+                    try pair.encode(pt.x)
+                    try pair.encode(pt.y)
+                }
+            }
             if let lastCommittedPoint {
                 try c.encode(lastCommittedPoint, forKey: DynamicCodingKey("lastCommittedPoint"))
             } else if type == .arrow || type == .line || type == .freedraw {

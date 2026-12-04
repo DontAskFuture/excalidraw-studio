@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import Combine
+import simd
 
 // MARK: - ToolType
 
@@ -146,7 +147,13 @@ public struct ExcalidrawClipboardPayload: Codable, Equatable, Sendable {
 /// selection, tool state, camera, active drawing styles, and bounded undo/redo history.
 @MainActor
 public final class SceneStore: ObservableObject {
-    @Published public private(set) var document: ExcalidrawDocument
+    @Published public private(set) var document: ExcalidrawDocument {
+        didSet {
+            documentRevision &+= 1
+            cachedSpatialIndex = nil
+            internFilesIntoAssetPool(document.files)
+        }
+    }
     @Published public var selectedElementIDs: Set<String> = []
     @Published public var activeTool: ToolType = .select
     @Published public var camera: CanvasCamera = CanvasCamera()
@@ -165,10 +172,45 @@ public final class SceneStore: ObservableObject {
     @Published public var isDirty: Bool = false
 
     public let maxHistoryCount: Int
+    public private(set) var documentRevision: UInt64 = 0
 
-    private var undoStack: [ExcalidrawDocument] = []
-    private var redoStack: [ExcalidrawDocument] = []
+    /// Compact element-level undo/redo delta storing ONLY modified/removed elements per step,
+    /// avoiding 100 full `[ExcalidrawElement]` array & base64 `files` copies in memory.
+    private struct HistoryPatch {
+        let restoredElements: [String: ExcalidrawElement]
+        let restoredOrder: [String]?
+        let restoredAppState: ExcalidrawAppState?
+        let restoredFileIDs: Set<String>?
+
+        var storedElementCount: Int { restoredElements.count }
+    }
+
+    private var undoPatches: [HistoryPatch] = []
+    private var redoPatches: [HistoryPatch] = []
+    /// Holds at most 1 pre-mutation snapshot (without binary `files`) until the next edit or `undo()` compacts it.
+    private var uncompactedSnapshot: ExcalidrawDocument?
+    private var uncompactedFileIDs: Set<String>?
+    /// Deduplicated binary asset pool shared across live document and undo/redo history.
+    private var assetPool: [String: ExcalidrawBinaryFile] = [:]
     private var isInInteractiveEdit: Bool = false
+    private var cachedSpatialIndex: SpatialElementIndex?
+
+    /// Total `ExcalidrawElement` copies retained across the compacted undo & redo stacks (telemetry for memory tests).
+    public var undoHistoryStoredElementCount: Int {
+        compactPendingUndoSnapshotIfNeeded()
+        return undoPatches.reduce(0) { $0 + $1.storedElementCount }
+            + redoPatches.reduce(0) { $0 + $1.storedElementCount }
+    }
+
+    /// Cached uniform spatial grid + `activeElements` + `elementsByID` for the current `documentRevision`.
+    public var spatialIndex: SpatialElementIndex {
+        if let cachedSpatialIndex {
+            return cachedSpatialIndex
+        }
+        let built = SpatialElementIndex(elements: document.elements)
+        cachedSpatialIndex = built
+        return built
+    }
 
     public init(
         document: ExcalidrawDocument = .empty(),
@@ -177,6 +219,7 @@ public final class SceneStore: ObservableObject {
         self.document = document
         self.maxHistoryCount = max(1, maxHistoryCount)
         self.camera = Self.cameraFromAppState(document.appState)
+        internFilesIntoAssetPool(document.files)
     }
 
     // MARK: Document Lifecycle
@@ -186,14 +229,20 @@ public final class SceneStore: ObservableObject {
         resetHistory: Bool = true,
         preserveViewport: Bool = false
     ) {
+        if !resetHistory {
+            pushUndoSnapshot()
+        }
         self.document = newDocument
         if !preserveViewport {
             self.camera = Self.cameraFromAppState(newDocument.appState)
         }
         self.selectedElementIDs = []
         if resetHistory {
-            self.undoStack.removeAll()
-            self.redoStack.removeAll()
+            self.undoPatches.removeAll()
+            self.redoPatches.removeAll()
+            self.uncompactedSnapshot = nil
+            self.uncompactedFileIDs = nil
+            self.assetPool = newDocument.files
             updateHistoryFlags()
         }
         self.isDirty = false
@@ -227,7 +276,125 @@ public final class SceneStore: ObservableObject {
         isDirty = false
     }
 
-    // MARK: Undo / Redo
+    // MARK: Undo / Redo (Element-Level Diffs)
+
+    private func internFilesIntoAssetPool(_ files: [String: ExcalidrawBinaryFile]) {
+        guard !files.isEmpty else { return }
+        for (id, file) in files where assetPool[id] == nil {
+            assetPool[id] = file
+        }
+    }
+
+    private func compactPendingUndoSnapshotIfNeeded() {
+        guard var base = uncompactedSnapshot else { return }
+        if let fileIDs = uncompactedFileIDs {
+            var restoredFiles: [String: ExcalidrawBinaryFile] = [:]
+            restoredFiles.reserveCapacity(fileIDs.count)
+            for id in fileIDs {
+                if let f = assetPool[id] {
+                    restoredFiles[id] = f
+                }
+            }
+            base.files = restoredFiles
+        }
+        uncompactedSnapshot = nil
+        uncompactedFileIDs = nil
+
+        let patch = Self.makePatch(restoring: base, from: document)
+        undoPatches.append(patch)
+        if undoPatches.count > maxHistoryCount {
+            undoPatches.removeFirst(undoPatches.count - maxHistoryCount)
+        }
+    }
+
+    private static func makePatch(
+        restoring target: ExcalidrawDocument,
+        from current: ExcalidrawDocument
+    ) -> HistoryPatch {
+        var currentByID: [String: ExcalidrawElement] = [:]
+        currentByID.reserveCapacity(current.elements.count)
+        var currentIDs: [String] = []
+        currentIDs.reserveCapacity(current.elements.count)
+        for el in current.elements {
+            currentByID[el.id] = el
+            currentIDs.append(el.id)
+        }
+
+        var targetIDs: [String] = []
+        targetIDs.reserveCapacity(target.elements.count)
+        var restoredElements: [String: ExcalidrawElement] = [:]
+
+        for tEl in target.elements {
+            targetIDs.append(tEl.id)
+            if let cEl = currentByID[tEl.id] {
+                if tEl.version == cEl.version
+                    && tEl.versionNonce == cEl.versionNonce
+                    && tEl.isDeleted == cEl.isDeleted
+                    && tEl == cEl {
+                    continue
+                }
+                restoredElements[tEl.id] = tEl
+            } else {
+                restoredElements[tEl.id] = tEl
+            }
+        }
+
+        let restoredOrder: [String]? = (targetIDs == currentIDs) ? nil : targetIDs
+        let restoredAppState: ExcalidrawAppState? = (target.appState == current.appState) ? nil : target.appState
+        let targetFileIDs = Set(target.files.keys)
+        let currentFileIDs = Set(current.files.keys)
+        let restoredFileIDs: Set<String>? = (targetFileIDs == currentFileIDs) ? nil : targetFileIDs
+
+        return HistoryPatch(
+            restoredElements: restoredElements,
+            restoredOrder: restoredOrder,
+            restoredAppState: restoredAppState,
+            restoredFileIDs: restoredFileIDs
+        )
+    }
+
+    private func applyPatch(_ patch: HistoryPatch, to current: ExcalidrawDocument) -> ExcalidrawDocument {
+        var next = current
+        if let order = patch.restoredOrder {
+            var currentByID: [String: ExcalidrawElement] = [:]
+            currentByID.reserveCapacity(current.elements.count)
+            for el in current.elements {
+                currentByID[el.id] = el
+            }
+            var rebuilt: [ExcalidrawElement] = []
+            rebuilt.reserveCapacity(order.count)
+            for id in order {
+                if let mod = patch.restoredElements[id] {
+                    rebuilt.append(mod)
+                } else if let existing = currentByID[id] {
+                    rebuilt.append(existing)
+                }
+            }
+            next.elements = rebuilt
+        } else if !patch.restoredElements.isEmpty {
+            for idx in next.elements.indices {
+                let id = next.elements[idx].id
+                if let mod = patch.restoredElements[id] {
+                    next.elements[idx] = mod
+                }
+            }
+        }
+
+        if let appState = patch.restoredAppState {
+            next.appState = appState
+        }
+        if let fileIDs = patch.restoredFileIDs {
+            var rebuiltFiles: [String: ExcalidrawBinaryFile] = [:]
+            rebuiltFiles.reserveCapacity(fileIDs.count)
+            for id in fileIDs {
+                if let f = assetPool[id] ?? current.files[id] {
+                    rebuiltFiles[id] = f
+                }
+            }
+            next.files = rebuiltFiles
+        }
+        return next
+    }
 
     /// Begins a multi-frame interactive edit (e.g. dragging or resizing) so the entire
     /// gesture collapses into a single undo entry.
@@ -239,47 +406,62 @@ public final class SceneStore: ObservableObject {
 
     public func endInteractiveEdit() {
         isInInteractiveEdit = false
+        compactPendingUndoSnapshotIfNeeded()
+        updateHistoryFlags()
     }
 
     public func undo() {
-        guard let previous = undoStack.popLast() else { return }
-        redoStack.append(document)
-        document = previous
+        compactPendingUndoSnapshotIfNeeded()
+        guard let undoPatch = undoPatches.popLast() else { return }
+        let restored = applyPatch(undoPatch, to: document)
+        let redoPatch = Self.makePatch(restoring: document, from: restored)
+        redoPatches.append(redoPatch)
+        document = restored
         pruneSelectionToActiveElements()
         isDirty = true
         updateHistoryFlags()
     }
 
     public func redo() {
-        guard let next = redoStack.popLast() else { return }
-        undoStack.append(document)
-        if undoStack.count > maxHistoryCount {
-            undoStack.removeFirst(undoStack.count - maxHistoryCount)
+        compactPendingUndoSnapshotIfNeeded()
+        guard let redoPatch = redoPatches.popLast() else { return }
+        let restored = applyPatch(redoPatch, to: document)
+        let undoPatch = Self.makePatch(restoring: document, from: restored)
+        undoPatches.append(undoPatch)
+        if undoPatches.count > maxHistoryCount {
+            undoPatches.removeFirst(undoPatches.count - maxHistoryCount)
         }
-        document = next
+        document = restored
         pruneSelectionToActiveElements()
         isDirty = true
         updateHistoryFlags()
     }
 
     private func pushUndoSnapshot() {
-        undoStack.append(document)
-        if undoStack.count > maxHistoryCount {
-            undoStack.removeFirst(undoStack.count - maxHistoryCount)
+        compactPendingUndoSnapshotIfNeeded()
+        var stripped = document
+        let fileKeys = Set(stripped.files.keys)
+        stripped.files = [:]
+        uncompactedSnapshot = stripped
+        uncompactedFileIDs = fileKeys
+        if (undoPatches.count + 1) > maxHistoryCount && !undoPatches.isEmpty {
+            undoPatches.removeFirst((undoPatches.count + 1) - maxHistoryCount)
         }
-        redoStack.removeAll()
+        redoPatches.removeAll()
         updateHistoryFlags()
     }
 
     private func updateHistoryFlags() {
-        canUndo = !undoStack.isEmpty
-        canRedo = !redoStack.isEmpty
+        canUndo = !undoPatches.isEmpty || uncompactedSnapshot != nil
+        canRedo = !redoPatches.isEmpty
     }
 
     // MARK: Selection & Hit Testing
 
     public var selectedElements: [ExcalidrawElement] {
-        document.elements.filter { !$0.isDeleted && selectedElementIDs.contains($0.id) }
+        guard !selectedElementIDs.isEmpty else { return [] }
+        let index = spatialIndex
+        return index.activeElements.filter { selectedElementIDs.contains($0.id) }
     }
 
     public var selectionBounds: CGRect? {
@@ -300,7 +482,7 @@ public final class SceneStore: ObservableObject {
 
     public func selectAll() {
         selectedElementIDs = Set(
-            document.activeElements
+            spatialIndex.activeElements
                 .filter { $0.containerId == nil }
                 .map(\.id)
         )
@@ -311,29 +493,18 @@ public final class SceneStore: ObservableObject {
     }
 
     public func selectElements(in sceneRect: CGRect) {
-        let normalized = sceneRect.standardized
-        var matched: Set<String> = []
-        for el in document.activeElements {
-            if el.containerId != nil { continue }
-            if normalized.intersects(ElementGeometry.rotatedBoundingBox(of: el)) {
-                matched.insert(el.id)
-            }
-        }
-        selectedElementIDs = matched
+        selectedElementIDs = spatialIndex.topLevelElementIDs(intersecting: sceneRect)
     }
 
-    /// Hit-tests top-most active element at `scenePoint`, resolving bound text labels
-    /// to their parent container shape when applicable.
+    /// Hit-tests top-most active element at `scenePoint` in `O(1)` average time via `spatialIndex`,
+    /// resolving bound text labels to their parent container shape when applicable.
     public func hitTest(at scenePoint: CGPoint, tolerance: Double = 8.0) -> ExcalidrawElement? {
-        guard let hit = ElementGeometry.hitTestTopElement(
-            at: scenePoint,
-            in: document.elements,
-            tolerance: tolerance
-        ) else {
+        let index = spatialIndex
+        guard let hit = index.hitTestTopElement(at: scenePoint, tolerance: tolerance) else {
             return nil
         }
         if let containerId = hit.containerId,
-           let container = document.elements.first(where: { $0.id == containerId && !$0.isDeleted }) {
+           let container = index.elementsByID[containerId] {
             return container
         }
         return hit
@@ -484,24 +655,25 @@ public final class SceneStore: ObservableObject {
         let normalized = newBounds.standardized
         let oldBox = ElementGeometry.boundingBox(of: document.elements[idx])
 
-        if var points = document.elements[idx].points, !points.isEmpty {
+        if var packed = document.elements[idx].packedPoints, !packed.isEmpty {
             let oldW = max(Double(oldBox.width), 1.0)
             let oldH = max(Double(oldBox.height), 1.0)
             let scaleX = max(Double(normalized.width), 1.0) / oldW
             let scaleY = max(Double(normalized.height), 1.0) / oldH
             let originX = Double(oldBox.minX)
             let originY = Double(oldBox.minY)
-            points = points.map { pair in
-                guard pair.count >= 2 else { return pair }
-                let absX = document.elements[idx].x + pair[0]
-                let absY = document.elements[idx].y + pair[1]
-                return [(absX - originX) * scaleX, (absY - originY) * scaleY]
+            let elX = document.elements[idx].x
+            let elY = document.elements[idx].y
+            for pIdx in packed.indices {
+                let absX = elX + packed[pIdx].x
+                let absY = elY + packed[pIdx].y
+                packed[pIdx] = SIMD2<Double>((absX - originX) * scaleX, (absY - originY) * scaleY)
             }
             document.elements[idx].x = Double(normalized.minX)
             document.elements[idx].y = Double(normalized.minY)
             document.elements[idx].width = Double(normalized.width)
             document.elements[idx].height = Double(normalized.height)
-            document.elements[idx].points = points
+            document.elements[idx].packedPoints = packed
         } else {
             document.elements[idx].x = Double(normalized.minX)
             document.elements[idx].y = Double(normalized.minY)

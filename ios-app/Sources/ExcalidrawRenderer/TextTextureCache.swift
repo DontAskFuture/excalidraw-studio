@@ -14,12 +14,11 @@ public struct CachedTextTexture {
     public let rasterScale: CGFloat
 }
 
-/// Cache key identifying a rendered multi-line Excalidraw text label.
+/// Cache key identifying a rendered multi-line Excalidraw text label (color-independent `.r8Unorm` mask).
 public struct TextRenderKey: Hashable, Sendable {
     public let text: String
     public let fontFamily: Int
     public let fontSizeTenths: Int
-    public let colorHex: String
     public let textAlign: String
     public let maxWidthRounded: Int
     public let scaleBucket: Int
@@ -28,15 +27,15 @@ public struct TextRenderKey: Hashable, Sendable {
         text: String,
         fontFamily: Int,
         fontSize: Double,
-        colorHex: String,
+        colorHex: String = "",
         textAlign: String,
         maxWidth: Double?,
         rasterScale: CGFloat
     ) {
+        _ = colorHex // Color is applied dynamically in `texturedFragment` so recoloring is a 100% cache hit.
         self.text = text
         self.fontFamily = fontFamily
         self.fontSizeTenths = Int((fontSize * 10.0).rounded())
-        self.colorHex = colorHex.lowercased()
         self.textAlign = textAlign.lowercased()
         if let maxWidth, maxWidth.isFinite, maxWidth > 0 {
             self.maxWidthRounded = Int(maxWidth.rounded())
@@ -244,46 +243,64 @@ public enum ExcalidrawTypography {
     }
 }
 
-/// LRU Metal texture cache for CoreText-rendered multi-line text elements and embedded Excalidraw images.
+/// Byte-budgeted LRU Metal texture cache for single-channel `.r8Unorm` CoreText glyph masks
+/// (75% smaller than RGBA8, color-independent) and embedded Excalidraw images.
 public final class TextTextureCache {
     private struct TextEntry {
         let value: CachedTextTexture
+        let byteSize: Int
         var lastUsedTick: UInt64
     }
 
     private struct ImageEntry {
         let texture: MTLTexture
+        let byteSize: Int
         var lastUsedTick: UInt64
     }
 
     private let device: MTLDevice
     private let maxTextEntries: Int
     private let maxImageEntries: Int
+    public let maxTextBytes: Int
+    public let maxImageBytes: Int
+    public private(set) var currentTextBytes: Int = 0
+    public private(set) var currentImageBytes: Int = 0
+
     private var tick: UInt64 = 0
     private var textEntries: [TextRenderKey: TextEntry] = [:]
     private var imageEntries: [String: ImageEntry] = [:]
 
-    public init(device: MTLDevice, maxTextEntries: Int = 256, maxImageEntries: Int = 64) {
+    public init(
+        device: MTLDevice,
+        maxTextEntries: Int = 512,
+        maxImageEntries: Int = 64,
+        maxTextBytes: Int = 24 * 1024 * 1024,
+        maxImageBytes: Int = 128 * 1024 * 1024
+    ) {
         self.device = device
-        self.maxTextEntries = max(maxTextEntries, 16)
-        self.maxImageEntries = max(maxImageEntries, 8)
+        self.maxTextEntries = max(maxTextEntries, 8)
+        self.maxImageEntries = max(maxImageEntries, 4)
+        self.maxTextBytes = max(maxTextBytes, 64 * 1024)
+        self.maxImageBytes = max(maxImageBytes, 256 * 1024)
     }
 
     public var cachedTextCount: Int { textEntries.count }
     public var cachedImageCount: Int { imageEntries.count }
 
-    /// Clears all cached glyph and image textures.
+    /// Clears all cached glyph and image textures, releasing GPU memory immediately.
     public func removeAll() {
         textEntries.removeAll()
         imageEntries.removeAll()
+        currentTextBytes = 0
+        currentImageBytes = 0
     }
 
-    /// Returns a cached (or freshly rasterized) `MTLTexture` for an Excalidraw text label.
+    /// Returns a cached (or freshly rasterized) single-channel `.r8Unorm` `MTLTexture` mask for an Excalidraw text label.
     public func textureForText(
         _ text: String,
         fontFamily: Int,
         fontSize: Double,
-        colorHex: String,
+        colorHex: String = "",
         textAlign: String,
         maxWidth: Double?,
         rasterScale: CGFloat
@@ -310,13 +327,15 @@ public final class TextTextureCache {
             return existing.value
         }
 
-        let rgba = ColorParser.parseRGBA(colorHex) ?? SIMD4<Float>(0.118, 0.118, 0.118, 1.0)
-        let cgColor = ColorParser.cgColor(from: rgba)
+        // Rasterize white (1.0) glyphs onto a 1-byte-per-pixel grayscale mask; vertex color tints in shader.
+        let graySpace = CGColorSpaceCreateDeviceGray()
+        let whiteColor = CGColor(colorSpace: graySpace, components: [1.0, 1.0])
+            ?? ColorParser.cgColor(from: SIMD4<Float>(1, 1, 1, 1))
         let attr = ExcalidrawTypography.attributedString(
             text: text,
             fontFamily: fontFamily,
             fontSize: CGFloat(max(fontSize, 4.0)),
-            color: cgColor,
+            color: whiteColor,
             textAlign: textAlign
         )
 
@@ -336,9 +355,9 @@ public final class TextTextureCache {
         let pixelWidth = max(1, Int(ceil(logicalWidth * safeScale)))
         let pixelHeight = max(1, Int(ceil(logicalHeight * safeScale)))
 
-        let bytesPerRow = pixelWidth * 4
-        var pixelBuffer = [UInt8](repeating: 0, count: bytesPerRow * pixelHeight)
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bytesPerRow = pixelWidth // 1 byte per pixel (.r8Unorm) -> 75% less RAM & bandwidth than RGBA8!
+        let byteSize = bytesPerRow * pixelHeight
+        var pixelBuffer = [UInt8](repeating: 0, count: byteSize)
 
         let drawn: Bool = pixelBuffer.withUnsafeMutableBytes { rawBuf in
             guard let baseAddress = rawBuf.baseAddress else { return false }
@@ -348,16 +367,16 @@ public final class TextTextureCache {
                 height: pixelHeight,
                 bitsPerComponent: 8,
                 bytesPerRow: bytesPerRow,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                space: graySpace,
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
             ) else {
                 return false
             }
 
             ctx.setAllowsAntialiasing(true)
             ctx.setShouldAntialias(true)
-            ctx.setAllowsFontSmoothing(true)
-            ctx.setShouldSmoothFonts(true)
+            ctx.setAllowsFontSmoothing(false)
+            ctx.setShouldSmoothFonts(false)
             ctx.setAllowsFontSubpixelPositioning(true)
             ctx.setShouldSubpixelPositionFonts(true)
 
@@ -378,7 +397,7 @@ public final class TextTextureCache {
         guard drawn else { return nil }
 
         let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm,
+            pixelFormat: .r8Unorm,
             width: pixelWidth,
             height: pixelHeight,
             mipmapped: false
@@ -402,8 +421,9 @@ public final class TextTextureCache {
             rasterScale: safeScale
         )
 
-        evictTextIfNeeded()
-        textEntries[key] = TextEntry(value: result, lastUsedTick: tick)
+        evictTextIfNeeded(incomingBytes: byteSize)
+        textEntries[key] = TextEntry(value: result, byteSize: byteSize, lastUsedTick: tick)
+        currentTextBytes += byteSize
         return result
     }
 
@@ -473,8 +493,10 @@ public final class TextTextureCache {
             )
         }
 
-        evictImageIfNeeded()
-        imageEntries[fileID] = ImageEntry(texture: texture, lastUsedTick: tick)
+        let imageByteSize = bytesPerRow * height
+        evictImageIfNeeded(incomingBytes: imageByteSize)
+        imageEntries[fileID] = ImageEntry(texture: texture, byteSize: imageByteSize, lastUsedTick: tick)
+        currentImageBytes += imageByteSize
         return texture
     }
 
@@ -491,21 +513,25 @@ public final class TextTextureCache {
         return payload.removingPercentEncoding?.data(using: .utf8)
     }
 
-    private func evictTextIfNeeded() {
-        while textEntries.count >= maxTextEntries {
-            guard let oldestKey = textEntries.min(by: { $0.value.lastUsedTick < $1.value.lastUsedTick })?.key else {
+    private func evictTextIfNeeded(incomingBytes: Int) {
+        while !textEntries.isEmpty &&
+                (textEntries.count >= maxTextEntries || (currentTextBytes + incomingBytes) > maxTextBytes) {
+            guard let oldestKey = textEntries.min(by: { $0.value.lastUsedTick < $1.value.lastUsedTick })?.key,
+                  let removed = textEntries.removeValue(forKey: oldestKey) else {
                 break
             }
-            textEntries.removeValue(forKey: oldestKey)
+            currentTextBytes = max(0, currentTextBytes - removed.byteSize)
         }
     }
 
-    private func evictImageIfNeeded() {
-        while imageEntries.count >= maxImageEntries {
-            guard let oldestKey = imageEntries.min(by: { $0.value.lastUsedTick < $1.value.lastUsedTick })?.key else {
+    private func evictImageIfNeeded(incomingBytes: Int) {
+        while !imageEntries.isEmpty &&
+                (imageEntries.count >= maxImageEntries || (currentImageBytes + incomingBytes) > maxImageBytes) {
+            guard let oldestKey = imageEntries.min(by: { $0.value.lastUsedTick < $1.value.lastUsedTick })?.key,
+                  let removed = imageEntries.removeValue(forKey: oldestKey) else {
                 break
             }
-            imageEntries.removeValue(forKey: oldestKey)
+            currentImageBytes = max(0, currentImageBytes - removed.byteSize)
         }
     }
 }

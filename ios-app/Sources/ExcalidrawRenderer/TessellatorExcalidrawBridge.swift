@@ -306,15 +306,11 @@ public extension Tessellator {
 
     /// Computes the midpoint along an arrow/line polyline's arc length.
     static func polylineMidpoint(of element: ExcalidrawElement) -> CGPoint {
-        let raw = element.points ?? []
-        let pts: [CGPoint] = raw.compactMap { pair in
-            guard pair.count >= 2 else { return nil }
-            return CGPoint(x: element.x + pair[0], y: element.y + pair[1])
-        }
-        guard pts.count >= 2 else {
+        guard let packed = element.packedPoints, packed.count >= 2 else {
             let box = ElementGeometry.boundingBox(of: element)
             return CGPoint(x: box.midX, y: box.midY)
         }
+        let pts: [CGPoint] = packed.map { CGPoint(x: element.x + $0.x, y: element.y + $0.y) }
         var totalLen: CGFloat = 0
         var segLens: [CGFloat] = []
         segLens.reserveCapacity(pts.count - 1)

@@ -187,7 +187,8 @@ public enum Tessellator {
     public static func tessellateTexturedQuad(
         rect: CGRect,
         tintColor: SIMD4<Float> = SIMD4<Float>(1, 1, 1, 1),
-        angle: Float = 0
+        angle: Float = 0,
+        flags: CanvasVertex.Flags = .texturedQuad
     ) -> [CanvasVertex] {
         guard rect.width.isFinite, rect.height.isFinite, rect.width > 0, rect.height > 0 else {
             return []
@@ -206,7 +207,7 @@ public enum Tessellator {
         let br = rotatePoint(rawBR, around: center, angle: angle)
         let bl = rotatePoint(rawBL, around: center, angle: angle)
 
-        let f = CanvasVertex.Flags.texturedQuad.rawValue
+        let f = flags.rawValue
         return [
             CanvasVertex(position: tl, color: tintColor, uv: SIMD2<Float>(0, 0), flags: f),
             CanvasVertex(position: tr, color: tintColor, uv: SIMD2<Float>(1, 0), flags: f),
@@ -679,6 +680,67 @@ public enum Tessellator {
         )
 
         return vertices
+    }
+
+    /// Incrementally tessellates a single newly-arrived freedraw segment (`O(1)` per input sample)
+    /// with round caps so live macOS sketching never re-tessellates the entire stroke from sample 0.
+    public static func tessellateIncrementalFreedrawSegment(
+        from p0: SIMD2<Float>,
+        to p1: SIMD2<Float>,
+        startHalfWidth hw0: Float,
+        endHalfWidth hw1: Float,
+        color: SIMD4<Float>,
+        includeStartCap: Bool,
+        capSegments: Int = 8
+    ) -> [CanvasVertex] {
+        let safeHW0 = max(hw0.isFinite ? hw0 : 1.5, 0.25)
+        let safeHW1 = max(hw1.isFinite ? hw1 : 1.5, 0.25)
+        let dist = simd_distance(p0, p1)
+        if dist < 0.05 {
+            return includeStartCap
+                ? tessellateRoundDisc(center: p0, radius: safeHW0, color: color, segments: max(capSegments * 2, 10))
+                : []
+        }
+
+        let dir = (p1 - p0) / dist
+        let normal = SIMD2<Float>(-dir.y, dir.x)
+        let ribbonFlag = CanvasVertex.Flags.strokeRibbon.rawValue
+
+        var out: [CanvasVertex] = []
+        out.reserveCapacity(6 + capSegments * 6)
+
+        if includeStartCap {
+            appendSemiCircleCap(
+                into: &out,
+                center: p0,
+                outwardDir: -dir,
+                radius: safeHW0,
+                color: color,
+                segments: capSegments
+            )
+        }
+
+        let v0L = CanvasVertex(position: p0 + normal * safeHW0, color: color, uv: normal, edgeDistance: 1.0, halfWidth: safeHW0, flags: ribbonFlag)
+        let v0R = CanvasVertex(position: p0 - normal * safeHW0, color: color, uv: -normal, edgeDistance: -1.0, halfWidth: safeHW0, flags: ribbonFlag)
+        let v1L = CanvasVertex(position: p1 + normal * safeHW1, color: color, uv: normal, edgeDistance: 1.0, halfWidth: safeHW1, flags: ribbonFlag)
+        let v1R = CanvasVertex(position: p1 - normal * safeHW1, color: color, uv: -normal, edgeDistance: -1.0, halfWidth: safeHW1, flags: ribbonFlag)
+
+        out.append(v0L)
+        out.append(v0R)
+        out.append(v1R)
+        out.append(v0L)
+        out.append(v1R)
+        out.append(v1L)
+
+        appendSemiCircleCap(
+            into: &out,
+            center: p1,
+            outwardDir: dir,
+            radius: safeHW1,
+            color: color,
+            segments: capSegments
+        )
+        return out
     }
 
     // MARK: - Arrowheads

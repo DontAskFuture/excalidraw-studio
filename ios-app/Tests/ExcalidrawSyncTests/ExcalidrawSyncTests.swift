@@ -942,4 +942,56 @@ struct ExcalidrawSyncTests {
             Issue.record("Unexpected error type: \(error)")
         }
     }
+
+    @Test("LocalFileWorkspaceStore saveScene skips rewriting immutable assets already on disk")
+    func saveSceneSkipsRewritingImmutableAssetsAndPreservesInlineFallback() async throws {
+        try await withTempDir { root in
+            let store = LocalFileWorkspaceStore(rootURL: root, autoBootstrap: false)
+            let proj = try await store.createProject(name: "Perf Workspace")
+            let file = ExcalidrawBinaryFile(
+                id: "asset_immutable_1",
+                mimeType: "image/png",
+                dataURL: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                created: 1700000000
+            )
+            let img = ExcalidrawElement(
+                id: "img-node",
+                type: .image,
+                x: 20,
+                y: 20,
+                width: 100,
+                height: 100,
+                fileId: file.id
+            )
+            let initialDoc = ExcalidrawDocument(elements: [img], files: [file.id: file])
+            let scene = try await store.createScene(project: proj.slug, name: "Board", document: initialDoc)
+
+            let assetURL = store.assetFileURL(project: proj.slug, assetId: file.id)
+            #expect(FileManager.default.fileExists(atPath: assetURL.path))
+
+            // Backdate the asset file mtime by 120 seconds so any redundant rewrite would bump it.
+            let sentinelDate = Date(timeIntervalSince1970: 1_700_000_000)
+            try FileManager.default.setAttributes([.modificationDate: sentinelDate], ofItemAtPath: assetURL.path)
+
+            var updatedDoc = initialDoc
+            updatedDoc.elements.append(
+                ExcalidrawElement.makeRectangle(id: "r1", x: 180, y: 40, width: 120, height: 60)
+            )
+            _ = try await store.saveScene(
+                project: proj.slug,
+                scene: scene.slug,
+                document: updatedDoc,
+                mermaid: nil,
+                plantuml: nil
+            )
+
+            let attrsAfter = try FileManager.default.attributesOfItem(atPath: assetURL.path)
+            let mtimeAfter = try #require(attrsAfter[.modificationDate] as? Date)
+            #expect(abs(mtimeAfter.timeIntervalSince(sentinelDate)) < 0.001)
+
+            let reloaded = try await store.getScene(project: proj.slug, scene: scene.slug)
+            #expect(reloaded.elements.count == 2)
+            #expect(reloaded.files[file.id]?.dataURL == file.dataURL)
+        }
+    }
 }

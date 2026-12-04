@@ -86,18 +86,31 @@ final class CanvasInteractionController {
             selectedIDs: sceneStore.selectedElementIDs,
             draftElement: draftElement,
             marqueeRect: marqueeRect,
-            hiddenElementIDs: hiddenElementIDs
+            hiddenElementIDs: hiddenElementIDs,
+            spatialIndex: sceneStore.spatialIndex,
+            documentRevision: sceneStore.documentRevision
         )
+    }
+
+    private var isPointerGestureActive: Bool {
+        if case .idle = mode { return false }
+        return true
     }
 
     func panLive(screenDelta: CGSize) {
         liveCamera.pan(screenDelta: screenDelta)
+        if !isPointerGestureActive {
+            renderer?.setInteractiveRendering(true, settleAfter: 0.18)
+        }
         renderer?.camera = liveCamera
         scheduleCameraFlush()
     }
 
     func zoomLive(screenPoint: CGPoint, factor: Double) {
         liveCamera.zoomAt(screenPoint: screenPoint, factor: factor)
+        if !isPointerGestureActive {
+            renderer?.setInteractiveRendering(true, settleAfter: 0.18)
+        }
         renderer?.camera = liveCamera
         scheduleCameraFlush()
     }
@@ -160,11 +173,8 @@ final class CanvasInteractionController {
                         currentBounds: box
                     )
                 }
-                return
-            }
-
-            // 2. Check element hit test.
-            if let hit = sceneStore.hitTest(at: scenePoint, tolerance: tolerance) {
+            } else if let hit = sceneStore.hitTest(at: scenePoint, tolerance: tolerance) {
+                // 2. Check element hit test (O(1) spatial hash grid).
                 if additiveSelection {
                     sceneStore.selectElement(id: hit.id, additive: true)
                 } else if !sceneStore.selectedElementIDs.contains(hit.id) {
@@ -224,20 +234,23 @@ final class CanvasInteractionController {
             eraseElementIfHit(at: scenePoint, tolerance: tolerance * 1.4)
 
         case .freedraw:
-            // Used on macOS or when PencilKit overlay is not active.
+            // Used on macOS or when PencilKit overlay is not active: O(1) incremental GPU ink ribbon.
             let first = FreehandPoint(point: scenePoint, pressure: pressure, timestamp: timestamp)
             mode = .drawingFreehand(points: [first])
-            draftElement = FreehandConverter.toElement(
-                points: [first],
-                strokeColor: sceneStore.activeStrokeColor,
+            draftElement = nil
+            renderer?.beginLiveFreedraw(
+                at: scenePoint,
+                pressure: pressure,
+                strokeColorHex: sceneStore.activeStrokeColor,
                 strokeWidth: sceneStore.activeStrokeWidth,
                 opacity: sceneStore.activeOpacity,
-                epsilon: 0,
-                smoothPasses: 0,
                 simulatePressure: true
             )
         }
 
+        if isPointerGestureActive {
+            renderer?.setInteractiveRendering(true)
+        }
         pushTransientStateToRenderer()
     }
 
@@ -334,13 +347,7 @@ final class CanvasInteractionController {
                 height: abs(scenePoint.y - startScenePoint.y)
             )
             marqueeRect = rect
-            let normalized = rect.standardized
-            var matched: Set<String> = []
-            for el in sceneStore.document.activeElements where el.containerId == nil {
-                if normalized.intersects(ElementGeometry.rotatedBoundingBox(of: el)) {
-                    matched.insert(el.id)
-                }
-            }
+            let matched = sceneStore.spatialIndex.topLevelElementIDs(intersecting: rect)
             if matched != sceneStore.selectedElementIDs {
                 sceneStore.selectedElementIDs = matched
             }
@@ -349,17 +356,20 @@ final class CanvasInteractionController {
             eraseElementIfHit(at: scenePoint, tolerance: tolerance * 1.4)
 
         case .drawingFreehand(var points):
+            if let last = points.last {
+                let d = hypot(Double(scenePoint.x) - last.x, Double(scenePoint.y) - last.y)
+                if d < 0.35 {
+                    return
+                }
+            }
             points.append(FreehandPoint(point: scenePoint, pressure: pressure, timestamp: timestamp))
             mode = .drawingFreehand(points: points)
-            draftElement = FreehandConverter.toElement(
-                points: points,
-                strokeColor: sceneStore.activeStrokeColor,
-                strokeWidth: sceneStore.activeStrokeWidth,
-                opacity: sceneStore.activeOpacity,
-                epsilon: 0.4,
-                smoothPasses: 0,
+            renderer?.appendLiveFreedrawPoint(
+                scenePoint,
+                pressure: pressure,
                 simulatePressure: true
             )
+            return
         }
 
         pushTransientStateToRenderer()
@@ -429,6 +439,7 @@ final class CanvasInteractionController {
             marqueeRect = nil
 
         case .drawingFreehand(let points):
+            renderer?.clearLiveFreedraw()
             let epsilon = max(0.6, 1.2 / max(liveCamera.zoom, 0.25))
             if let finalStroke = FreehandConverter.toElement(
                 points: points,
@@ -446,6 +457,7 @@ final class CanvasInteractionController {
 
         mode = .idle
         pushTransientStateToRenderer()
+        renderer?.setInteractiveRendering(false)
     }
 
     func handlePointerCancelled() {
@@ -454,6 +466,8 @@ final class CanvasInteractionController {
             sceneStore.endInteractiveEdit()
         case .panning:
             flushCameraToStoreImmediately()
+        case .drawingFreehand:
+            renderer?.clearLiveFreedraw()
         default:
             break
         }
@@ -464,6 +478,7 @@ final class CanvasInteractionController {
         marqueeRect = nil
         mode = .idle
         pushTransientStateToRenderer()
+        renderer?.setInteractiveRendering(false)
     }
 
     func handleDoubleTap(viewPoint: CGPoint) {
@@ -536,7 +551,9 @@ final class CanvasInteractionController {
             selectedIDs: sceneStore.selectedElementIDs,
             draftElement: draftElement,
             marqueeRect: marqueeRect,
-            hiddenElementIDs: hiddenElementIDs
+            hiddenElementIDs: hiddenElementIDs,
+            spatialIndex: sceneStore.spatialIndex,
+            documentRevision: sceneStore.documentRevision
         )
     }
 
@@ -593,13 +610,13 @@ final class CanvasInteractionController {
         }
 
         for arrowID in partialArrowIDs {
-            guard var arrow = byID[arrowID], var pts = arrow.points, pts.count >= 2 else { continue }
+            guard var arrow = byID[arrowID], var pts = arrow.packedPoints, pts.count >= 2 else { continue }
             let oldOrigin = CGPoint(x: arrow.x, y: arrow.y)
             let startShape = arrow.startBinding.flatMap { byID[$0.elementId] }
             let endShape = arrow.endBinding.flatMap { byID[$0.elementId] }
 
-            var absStart = CGPoint(x: oldOrigin.x + pts[0][0], y: oldOrigin.y + pts[0][1])
-            var absEnd = CGPoint(x: oldOrigin.x + pts[pts.count - 1][0], y: oldOrigin.y + pts[pts.count - 1][1])
+            var absStart = CGPoint(x: oldOrigin.x + pts[0].x, y: oldOrigin.y + pts[0].y)
+            var absEnd = CGPoint(x: oldOrigin.x + pts[pts.count - 1].x, y: oldOrigin.y + pts[pts.count - 1].y)
 
             if let sShape = startShape {
                 let target: CGPoint
@@ -624,13 +641,17 @@ final class CanvasInteractionController {
 
             arrow.x = Double(absStart.x)
             arrow.y = Double(absStart.y)
-            pts[0] = [0, 0]
-            pts[pts.count - 1] = [Double(absEnd.x - absStart.x), Double(absEnd.y - absStart.y)]
-            arrow.points = pts
-            let xs = pts.map { $0[0] }
-            let ys = pts.map { $0[1] }
-            arrow.width = (xs.max() ?? 0) - (xs.min() ?? 0)
-            arrow.height = (ys.max() ?? 0) - (ys.min() ?? 0)
+            pts[0] = SIMD2<Double>(0, 0)
+            pts[pts.count - 1] = SIMD2<Double>(Double(absEnd.x - absStart.x), Double(absEnd.y - absStart.y))
+            arrow.packedPoints = pts
+            var minX = pts[0].x, maxX = pts[0].x
+            var minY = pts[0].y, maxY = pts[0].y
+            for p in pts {
+                minX = min(minX, p.x); maxX = max(maxX, p.x)
+                minY = min(minY, p.y); maxY = max(maxY, p.y)
+            }
+            arrow.width = maxX - minX
+            arrow.height = maxY - minY
             overrides[arrow.id] = arrow
 
             for el in active where el.containerId == arrow.id {
@@ -646,24 +667,23 @@ final class CanvasInteractionController {
         }
         let normalized = newBounds.standardized
         let oldBox = ElementGeometry.boundingBox(of: target)
-        if var points = target.points, !points.isEmpty {
+        if var packed = target.packedPoints, !packed.isEmpty {
             let oldW = max(Double(oldBox.width), 1.0)
             let oldH = max(Double(oldBox.height), 1.0)
             let scaleX = max(Double(normalized.width), 1.0) / oldW
             let scaleY = max(Double(normalized.height), 1.0) / oldH
             let originX = Double(oldBox.minX)
             let originY = Double(oldBox.minY)
-            points = points.map { pair in
-                guard pair.count >= 2 else { return pair }
-                let absX = target.x + pair[0]
-                let absY = target.y + pair[1]
-                return [(absX - originX) * scaleX, (absY - originY) * scaleY]
+            for idx in packed.indices {
+                let absX = target.x + packed[idx].x
+                let absY = target.y + packed[idx].y
+                packed[idx] = SIMD2<Double>((absX - originX) * scaleX, (absY - originY) * scaleY)
             }
             target.x = Double(normalized.minX)
             target.y = Double(normalized.minY)
             target.width = Double(normalized.width)
             target.height = Double(normalized.height)
-            target.points = points
+            target.packedPoints = packed
         } else {
             target.x = Double(normalized.minX)
             target.y = Double(normalized.minY)
@@ -1192,6 +1212,7 @@ public struct MetalCanvasView: UIViewRepresentable {
 
     public func makeUIView(context: Context) -> MTKView {
         let view = InteractiveMetalUIView(frame: .zero, device: context.coordinator.renderer?.device)
+        context.coordinator.hostView = view
         if let renderer = context.coordinator.renderer {
             renderer.configure(mtkView: view, preferredFramesPerSecond: 120)
         }
@@ -1232,11 +1253,43 @@ public struct MetalCanvasView: UIViewRepresentable {
     public final class Coordinator {
         let renderer: MetalCanvasRenderer?
         let interactionController: CanvasInteractionController
+        weak var hostView: MTKView?
+        nonisolated(unsafe) private var observerTokens: [NSObjectProtocol] = []
 
         init(sceneStore: SceneStore) {
             let renderer = MetalCanvasRenderer()
             self.renderer = renderer
             self.interactionController = CanvasInteractionController(sceneStore: sceneStore, renderer: renderer)
+
+            let nc = NotificationCenter.default
+            observerTokens.append(
+                nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak renderer] _ in
+                    Task { @MainActor in
+                        renderer?.purgeVolatileMemory()
+                    }
+                }
+            )
+            observerTokens.append(
+                nc.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak renderer] _ in
+                    Task { @MainActor in
+                        renderer?.purgeVolatileMemory()
+                    }
+                }
+            )
+            observerTokens.append(
+                nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak renderer] _ in
+                    Task { @MainActor in
+                        renderer?.requestRedraw()
+                    }
+                }
+            )
+        }
+
+        deinit {
+            let nc = NotificationCenter.default
+            for token in observerTokens {
+                nc.removeObserver(token)
+            }
         }
     }
 }
@@ -1342,7 +1395,9 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
         controller.renderer?.updateScene(
             document: controller.sceneStore.document,
             camera: controller.liveCamera,
-            selectedIDs: controller.sceneStore.selectedElementIDs
+            selectedIDs: controller.sceneStore.selectedElementIDs,
+            spatialIndex: controller.sceneStore.spatialIndex,
+            documentRevision: controller.sceneStore.documentRevision
         )
     }
 
@@ -1512,7 +1567,9 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
                 controller.renderer?.updateScene(
                     document: controller.sceneStore.document,
                     camera: controller.sceneStore.camera,
-                    selectedIDs: controller.sceneStore.selectedElementIDs
+                    selectedIDs: controller.sceneStore.selectedElementIDs,
+                    spatialIndex: controller.sceneStore.spatialIndex,
+                    documentRevision: controller.sceneStore.documentRevision
                 )
             }
             return
@@ -1595,6 +1652,7 @@ public struct MetalCanvasView: NSViewRepresentable {
 
     public func makeNSView(context: Context) -> MTKView {
         let view = InteractiveMetalNSView(frame: .zero, device: context.coordinator.renderer?.device)
+        context.coordinator.hostView = view
         if let renderer = context.coordinator.renderer {
             renderer.configure(mtkView: view, preferredFramesPerSecond: 120)
         }
@@ -1633,11 +1691,58 @@ public struct MetalCanvasView: NSViewRepresentable {
     public final class Coordinator {
         let renderer: MetalCanvasRenderer?
         let interactionController: CanvasInteractionController
+        weak var hostView: MTKView?
+        nonisolated(unsafe) private var observerTokens: [NSObjectProtocol] = []
 
         init(sceneStore: SceneStore) {
             let renderer = MetalCanvasRenderer()
             self.renderer = renderer
             self.interactionController = CanvasInteractionController(sceneStore: sceneStore, renderer: renderer)
+
+            let nc = NotificationCenter.default
+            observerTokens.append(
+                nc.addObserver(forName: NSApplication.didHideNotification, object: nil, queue: .main) { [weak renderer] _ in
+                    Task { @MainActor in
+                        renderer?.purgeVolatileMemory()
+                    }
+                }
+            )
+            observerTokens.append(
+                nc.addObserver(forName: NSApplication.didUnhideNotification, object: nil, queue: .main) { [weak renderer] _ in
+                    Task { @MainActor in
+                        renderer?.requestRedraw()
+                    }
+                }
+            )
+            observerTokens.append(
+                nc.addObserver(forName: NSWindow.didMiniaturizeNotification, object: nil, queue: .main) { [weak self] note in
+                    let senderID = (note.object as? NSWindow).map(ObjectIdentifier.init)
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              let win = self.hostView?.window,
+                              ObjectIdentifier(win) == senderID else { return }
+                        self.renderer?.purgeVolatileMemory()
+                    }
+                }
+            )
+            observerTokens.append(
+                nc.addObserver(forName: NSWindow.didDeminiaturizeNotification, object: nil, queue: .main) { [weak self] note in
+                    let senderID = (note.object as? NSWindow).map(ObjectIdentifier.init)
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              let win = self.hostView?.window,
+                              ObjectIdentifier(win) == senderID else { return }
+                        self.renderer?.requestRedraw()
+                    }
+                }
+            )
+        }
+
+        deinit {
+            let nc = NotificationCenter.default
+            for token in observerTokens {
+                nc.removeObserver(token)
+            }
         }
     }
 }

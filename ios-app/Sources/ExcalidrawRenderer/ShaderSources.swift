@@ -13,8 +13,10 @@ public struct CanvasVertex: Sendable, Equatable {
         case strokeRibbon = 1
         /// Anti-aliased round cap or round join fan (Euclidean radial distance in `uv`).
         case roundCap = 2
-        /// Textured quad (CoreText glyph atlas or embedded image).
+        /// Textured quad (embedded RGBA8 image).
         case texturedQuad = 3
+        /// Single-channel `.r8Unorm` CoreText glyph alpha mask tinted by `vertex.color`.
+        case alphaMaskQuad = 4
     }
 
     /// Straight RGBA color in `[0, 1]` (offset 0, 16 bytes).
@@ -299,6 +301,7 @@ struct TexturedVertexOut {
     float4 position [[position]];
     float2 uv;
     float4 color;
+    uint flags [[flat]];
 };
 
 vertex TexturedVertexOut texturedVertex(
@@ -311,6 +314,7 @@ vertex TexturedVertexOut texturedVertex(
     out.position = float4(sceneToNDC(v.position, uniforms), 0.0f, 1.0f);
     out.uv = v.uv;
     out.color = v.color;
+    out.flags = v.flags;
     return out;
 }
 
@@ -319,8 +323,16 @@ fragment float4 texturedFragment(
     texture2d<float> tex [[texture(0)]],
     sampler texSampler [[sampler(0)]]
 ) {
-    // CoreGraphics premultipliedLast textures are already premultiplied by source alpha.
     float4 sampleColor = tex.sample(texSampler, in.uv);
+    if (in.flags == 4u) {
+        // Single-channel .r8Unorm CoreText glyph alpha mask tinted by vertex color.
+        float a = clamp(in.color.a * sampleColor.r, 0.0f, 1.0f);
+        if (a <= 0.001f) {
+            discard_fragment();
+        }
+        return float4(in.color.rgb * a, a);
+    }
+    // CoreGraphics premultipliedLast RGBA8 image textures.
     float tintAlpha = clamp(in.color.a, 0.0f, 1.0f);
     float4 result = float4(sampleColor.rgb * in.color.rgb * tintAlpha, sampleColor.a * tintAlpha);
     if (result.a <= 0.001f) {

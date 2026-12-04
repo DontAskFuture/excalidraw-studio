@@ -292,10 +292,12 @@ public actor LocalFileWorkspaceStore: StudioWorkspaceClient {
             files: [:]
         )
 
-        // Persist embedded binary assets to assets/<id>.json
+        // Persist embedded binary assets to assets/<id>.json (skip immutable assets already on disk).
         for (assetId, fileData) in doc.files {
-            if (try? Self.validateAssetId(assetId)) != nil {
-                try atomicWriteJSON(fileData, to: assetFileURL(project: projectSlug, assetId: assetId))
+            guard (try? Self.validateAssetId(assetId)) != nil else { continue }
+            let assetURL = assetFileURL(project: projectSlug, assetId: assetId)
+            if !FileManager.default.fileExists(atPath: assetURL.path) {
+                try atomicWriteJSON(fileData, to: assetURL)
             }
         }
 
@@ -380,18 +382,13 @@ public actor LocalFileWorkspaceStore: StudioWorkspaceClient {
         try ensureProjectDirs(projectSlug)
         let sceneURL = sceneFileURL(project: projectSlug, scene: sceneSlug)
 
-        // Preserve any previously embedded file fallback if disk asset wasn't saved separately.
-        var existingFiles: [String: ExcalidrawBinaryFile] = [:]
-        if FileManager.default.fileExists(atPath: sceneURL.path),
-           let prevBytes = try? coordinatedReadData(at: sceneURL),
-           let prevDoc = try? decoder.decode(ExcalidrawDocument.self, from: prevBytes) {
-            existingFiles = prevDoc.files
-        }
-
-        // Persist any binary files passed in `document.files` to `assets/<id>.json`.
+        // Persist any new binary files passed in `document.files` to `assets/<id>.json`,
+        // skipping content-addressed assets that already exist on disk.
         for (assetId, binaryFile) in document.files {
-            if (try? Self.validateAssetId(assetId)) != nil {
-                try atomicWriteJSON(binaryFile, to: assetFileURL(project: projectSlug, assetId: assetId))
+            guard (try? Self.validateAssetId(assetId)) != nil else { continue }
+            let assetURL = assetFileURL(project: projectSlug, assetId: assetId)
+            if !FileManager.default.fileExists(atPath: assetURL.path) {
+                try atomicWriteJSON(binaryFile, to: assetURL)
             }
         }
 
@@ -402,8 +399,17 @@ public actor LocalFileWorkspaceStore: StudioWorkspaceClient {
         }
 
         var hydratedFiles: [String: ExcalidrawBinaryFile] = [:]
+        hydratedFiles.reserveCapacity(requestedIds.count)
+        var lazyPreviousFiles: [String: ExcalidrawBinaryFile]?
+
         for id in requestedIds {
             guard (try? Self.validateAssetId(id)) != nil else { continue }
+            // Fast path 1: reuse in-memory binary file directly (zero disk read or JSON decode).
+            if let inline = document.files[id] {
+                hydratedFiles[id] = inline
+                continue
+            }
+            // Fast path 2: hydrate from `assets/<id>.json` when omitted from `document.files`.
             let assetURL = assetFileURL(project: projectSlug, assetId: id)
             if FileManager.default.fileExists(atPath: assetURL.path),
                let raw = try? coordinatedReadData(at: assetURL),
@@ -411,11 +417,17 @@ public actor LocalFileWorkspaceStore: StudioWorkspaceClient {
                 hydratedFiles[id] = parsed
                 continue
             }
-            if let inline = document.files[id] {
-                hydratedFiles[id] = inline
-                continue
+            // Rare fallback: lazily decode previous `.excalidraw` file at most once if asset only existed inline on disk.
+            if lazyPreviousFiles == nil {
+                if FileManager.default.fileExists(atPath: sceneURL.path),
+                   let prevBytes = try? coordinatedReadData(at: sceneURL),
+                   let prevDoc = try? decoder.decode(ExcalidrawDocument.self, from: prevBytes) {
+                    lazyPreviousFiles = prevDoc.files
+                } else {
+                    lazyPreviousFiles = [:]
+                }
             }
-            if let fallback = existingFiles[id] {
+            if let fallback = lazyPreviousFiles?[id] {
                 hydratedFiles[id] = fallback
             }
         }

@@ -3,7 +3,13 @@ import ExcalidrawCore
 import Foundation
 import Metal
 import MetalKit
+import QuartzCore
 import simd
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 /// High-performance 120Hz Metal 2D vector & CoreText renderer for Excalidraw scenes.
 ///
@@ -18,19 +24,34 @@ import simd
 @MainActor
 public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
 
-    private struct ElementCacheKey: Hashable {
+    private struct ElementCacheKey: Hashable, Equatable {
         let id: String
         let version: Int
         let versionNonce: Int
     }
 
-    private struct CachedElementBuffers {
+    private struct CachedElementVertices {
         let key: ElementCacheKey
         let bounds: CGRect
-        let fillBuffer: MTLBuffer?
-        let fillVertexCount: Int
-        let strokeBuffer: MTLBuffer?
-        let strokeVertexCount: Int
+        let vertices: ContiguousArray<CanvasVertex>
+    }
+
+    private struct StaticArenaSlice {
+        let bounds: CGRect
+        let vertexStart: Int
+        let vertexCount: Int
+    }
+
+    private struct StaticVectorArena {
+        let keys: [ElementCacheKey]
+        let buffer: MTLBuffer?
+        let totalVertices: Int
+        let slicesByID: [String: StaticArenaSlice]
+    }
+
+    private enum ArenaUniformKind: Equatable {
+        case base
+        case dragged
     }
 
     private struct PipelineBundle {
@@ -64,35 +85,109 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
     // MARK: - Mutable Scene State (used by MTKViewDelegate draw loop)
 
     public var document: ExcalidrawDocument = .empty()
-    public var camera: CanvasCamera = CanvasCamera()
-    public var selectedIDs: Set<String> = []
-    public var hiddenElementIDs: Set<String> = []
+    public var camera: CanvasCamera = CanvasCamera() {
+        didSet {
+            if camera != oldValue { requestRedraw() }
+        }
+    }
+    public var selectedIDs: Set<String> = [] {
+        didSet {
+            if selectedIDs != oldValue { requestRedraw() }
+        }
+    }
+    public var hiddenElementIDs: Set<String> = [] {
+        didSet {
+            if hiddenElementIDs != oldValue { requestRedraw() }
+        }
+    }
     /// Element IDs translated purely on the GPU by `activeDragOffset` (zero re-tessellation during drag).
-    public var activeDragElementIDs: Set<String> = []
+    public var activeDragElementIDs: Set<String> = [] {
+        didSet {
+            if activeDragElementIDs != oldValue { requestRedraw() }
+        }
+    }
     /// Live scene-space translation applied on the GPU to `activeDragElementIDs` and their selection box.
-    public var activeDragOffset: SIMD2<Float> = .zero
+    public var activeDragOffset: SIMD2<Float> = .zero {
+        didSet {
+            if activeDragOffset != oldValue { requestRedraw() }
+        }
+    }
     /// Live transient element overrides (used for rubber-banding bound arrows, resizing, or rotating at 120Hz).
-    public var transientOverrides: [String: ExcalidrawElement] = [:]
-    public var draftElement: ExcalidrawElement?
-    public var marqueeRect: CGRect?
-    public var gridMode: CanvasGridMode = .none
-    public var gridSpacing: Float = 20.0
-    public var hoverCursorScenePoint: CGPoint?
-    public var hoverCursorRadius: Float = 6.0
+    public var transientOverrides: [String: ExcalidrawElement] = [:] {
+        didSet {
+            if !transientOverrides.isEmpty || !oldValue.isEmpty { requestRedraw() }
+        }
+    }
+    public var draftElement: ExcalidrawElement? {
+        didSet {
+            if draftElement != oldValue { requestRedraw() }
+        }
+    }
+    public var marqueeRect: CGRect? {
+        didSet {
+            if marqueeRect != oldValue { requestRedraw() }
+        }
+    }
+    public var gridMode: CanvasGridMode = .none {
+        didSet {
+            if gridMode != oldValue { requestRedraw() }
+        }
+    }
+    public var gridSpacing: Float = 20.0 {
+        didSet {
+            if gridSpacing != oldValue { requestRedraw() }
+        }
+    }
+    public var hoverCursorScenePoint: CGPoint? {
+        didSet {
+            if hoverCursorScenePoint != oldValue { requestRedraw() }
+        }
+    }
+    public var hoverCursorRadius: Float = 6.0 {
+        didSet {
+            if hoverCursorRadius != oldValue { requestRedraw() }
+        }
+    }
 
-    // MARK: - Cache Telemetry (useful for profiling & unit tests)
+    // MARK: - Cache & Render Loop Telemetry (useful for profiling & unit tests)
 
     public var cachedElementCount: Int { elementCache.count }
     public private(set) var cacheHitCount: Int = 0
     public private(set) var cacheMissCount: Int = 0
+    public private(set) var isInteractiveLoopActive: Bool = false
+    public private(set) var liveFreedrawVertexCount: Int = 0
+    public var staticArenaBufferLength: Int { staticArena?.buffer?.length ?? 0 }
 
     // MARK: - Private State
+
+    private weak var attachedView: MTKView?
+    private var idleSettleWorkItem: DispatchWorkItem?
+    private var lastSyncedDocumentRevision: UInt64?
+    private var cachedSpatialIndex: SpatialElementIndex?
 
     private let shaderLibrary: MTLLibrary
     private let samplerState: MTLSamplerState
     private var pipelines: PipelineBundle
-    private var elementCache: [String: CachedElementBuffers] = [:]
+    private var elementCache: [String: CachedElementVertices] = [:]
+    private var staticArena: StaticVectorArena?
     private var textLayoutCache: [String: CachedTextLayout] = [:]
+
+    // Triple-buffered transient vertex ring (selection chrome, marquee, large draft shapes) -> 0 per-frame allocations.
+    private var transientRingBuffers: [MTLBuffer?] = [nil, nil, nil]
+    private var transientRingCapacities: [Int] = [0, 0, 0]
+    private var transientRingSlot: Int = 0
+    private var transientSlotUsedVertices: Int = 0
+    private var transientScratchVertices: ContiguousArray<CanvasVertex> = []
+
+    // Double-buffered O(1) incremental live freedraw vertex arena.
+    private var liveFreedrawBuffers: [MTLBuffer?] = [nil, nil]
+    private var liveFreedrawCapacities: [Int] = [0, 0]
+    private var liveFreedrawRingSlot: Int = 0
+    private var liveFreedrawLastPoint: SIMD2<Float>?
+    private var liveFreedrawLastHalfWidth: Float = 1.5
+    private var liveFreedrawColor: SIMD4<Float> = SIMD4<Float>(0.1, 0.1, 0.1, 1.0)
+    private var liveFreedrawBaseWidth: Double = 3.6
+    private var liveFreedrawRunningPressure: Double = 0.65
 
     // MARK: - Initialization
 
@@ -135,19 +230,80 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         super.init()
     }
 
-    // MARK: - MTKView Setup & Scene Binding
+    // MARK: - MTKView Setup, Demand-Driven Loop & Scene Binding
 
-    /// Configures an `MTKView` for smooth 120Hz ProMotion rendering bound to this renderer.
+    /// Configures an `MTKView` for demand-driven rendering when idle (0% idle CPU/GPU)
+    /// and 120Hz ProMotion rendering during active gestures, capped to double buffering (`maximumDrawableCount = 2`).
     public func configure(mtkView: MTKView, preferredFramesPerSecond: Int = 120) {
+        attachedView = mtkView
         mtkView.device = device
         mtkView.colorPixelFormat = .bgra8Unorm
         mtkView.depthStencilPixelFormat = .invalid
         mtkView.framebufferOnly = true
         mtkView.preferredFramesPerSecond = preferredFramesPerSecond
-        mtkView.enableSetNeedsDisplay = false
-        mtkView.isPaused = false
+        mtkView.enableSetNeedsDisplay = true
+        mtkView.isPaused = true
+        isInteractiveLoopActive = false
+        #if canImport(AppKit)
+        mtkView.wantsLayer = true
+        #endif
+        if let metalLayer = mtkView.layer as? CAMetalLayer {
+            metalLayer.maximumDrawableCount = 2
+        }
         mtkView.delegate = self
         ensurePipelines(pixelFormat: mtkView.colorPixelFormat, sampleCount: mtkView.sampleCount)
+        requestRedraw()
+    }
+
+    /// Marks the attached `MTKView` dirty so a single frame renders on the next display cycle when paused.
+    public func requestRedraw() {
+        guard let view = attachedView, view.isPaused else { return }
+        #if canImport(UIKit)
+        view.setNeedsDisplay()
+        #elseif canImport(AppKit)
+        view.needsDisplay = true
+        #endif
+    }
+
+    /// Promotes the attached `MTKView` to continuous 120Hz ProMotion rendering during active gestures,
+    /// or returns it to paused demand-driven mode (`0%` idle CPU) once interaction finishes.
+    public func setInteractiveRendering(_ active: Bool, settleAfter: TimeInterval = 0) {
+        idleSettleWorkItem?.cancel()
+        idleSettleWorkItem = nil
+
+        guard let view = attachedView else {
+            isInteractiveLoopActive = active && settleAfter <= 0
+            return
+        }
+
+        if active {
+            if view.isPaused || view.enableSetNeedsDisplay {
+                view.enableSetNeedsDisplay = false
+                view.isPaused = false
+            }
+            isInteractiveLoopActive = true
+            if settleAfter > 0 {
+                let work = DispatchWorkItem { [weak self] in
+                    self?.pauseInteractiveLoop()
+                }
+                idleSettleWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + settleAfter, execute: work)
+            }
+        } else {
+            pauseInteractiveLoop()
+        }
+    }
+
+    private func pauseInteractiveLoop() {
+        idleSettleWorkItem?.cancel()
+        idleSettleWorkItem = nil
+        isInteractiveLoopActive = false
+        guard let view = attachedView else { return }
+        if !view.isPaused || !view.enableSetNeedsDisplay {
+            view.enableSetNeedsDisplay = true
+            view.isPaused = true
+        }
+        requestRedraw()
     }
 
     /// Atomically updates all scene properties consumed on the next `MTKViewDelegate` frame.
@@ -157,39 +313,204 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         selectedIDs: Set<String> = [],
         draftElement: ExcalidrawElement? = nil,
         marqueeRect: CGRect? = nil,
-        hiddenElementIDs: Set<String> = []
+        hiddenElementIDs: Set<String> = [],
+        spatialIndex: SpatialElementIndex? = nil,
+        documentRevision: UInt64? = nil
     ) {
+        let docChanged: Bool
+        if let documentRevision {
+            docChanged = (lastSyncedDocumentRevision != documentRevision)
+            lastSyncedDocumentRevision = documentRevision
+        } else {
+            docChanged = true
+            lastSyncedDocumentRevision = nil
+        }
+
+        let needsFrame = docChanged
+            || self.camera != camera
+            || self.selectedIDs != selectedIDs
+            || self.draftElement != draftElement
+            || self.marqueeRect != marqueeRect
+            || self.hiddenElementIDs != hiddenElementIDs
+
         self.document = document
+        self.cachedSpatialIndex = spatialIndex
         self.camera = camera
         self.selectedIDs = selectedIDs
         self.draftElement = draftElement
         self.marqueeRect = marqueeRect
         self.hiddenElementIDs = hiddenElementIDs
+
+        if needsFrame {
+            requestRedraw()
+        }
     }
 
-    /// Clears all cached element vertex buffers and CoreText glyph textures.
+    /// Clears all cached element vertices, batched Metal arenas, and CoreText glyph textures.
     public func invalidateCache() {
         elementCache.removeAll()
+        staticArena = nil
         textLayoutCache.removeAll()
         textTextureCache.removeAll()
+        transientRingBuffers = [nil, nil, nil]
+        transientRingCapacities = [0, 0, 0]
+        transientSlotUsedVertices = 0
         cacheHitCount = 0
         cacheMissCount = 0
+        requestRedraw()
+    }
+
+    /// Releases all recreatable GPU buffers and textures when the window is miniaturized, hidden, or backgrounded.
+    public func purgeVolatileMemory() {
+        pauseInteractiveLoop()
+        staticArena = nil
+        elementCache.removeAll(keepingCapacity: false)
+        textLayoutCache.removeAll(keepingCapacity: false)
+        textTextureCache.removeAll()
+        transientRingBuffers = [nil, nil, nil]
+        transientRingCapacities = [0, 0, 0]
+        transientSlotUsedVertices = 0
+        transientScratchVertices.removeAll(keepingCapacity: false)
+        liveFreedrawBuffers = [nil, nil]
+        liveFreedrawCapacities = [0, 0]
+        liveFreedrawVertexCount = 0
+        liveFreedrawLastPoint = nil
+    }
+
+    // MARK: - O(1) Incremental Live Freedraw API
+
+    /// Begins an incremental GPU-backed freedraw stroke, tessellating only the initial point cap.
+    public func beginLiveFreedraw(
+        at point: CGPoint,
+        pressure: Double = 0.5,
+        strokeColorHex: String,
+        strokeWidth: Double,
+        opacity: Double = 100.0,
+        simulatePressure: Bool = true
+    ) {
+        liveFreedrawRingSlot = (liveFreedrawRingSlot + 1) & 1
+        liveFreedrawVertexCount = 0
+
+        let rgba = ColorParser.parseRGBA(strokeColorHex, opacityPercent: opacity)
+        liveFreedrawColor = rgba
+        let baseWidth = max(1.0, strokeWidth * 1.8)
+        liveFreedrawBaseWidth = baseWidth
+        let clampedP = simulatePressure ? 0.65 : min(max(pressure, 0.0), 1.0)
+        liveFreedrawRunningPressure = clampedP
+        let initialWidth = max(0.75, baseWidth * (0.35 + 0.9 * clampedP) * 0.65)
+        let hw = Float(initialWidth * 0.5)
+        let p0 = SIMD2<Float>(Float(point.x), Float(point.y))
+        liveFreedrawLastPoint = p0
+        liveFreedrawLastHalfWidth = hw
+
+        guard rgba.w > 0.0001 else { return }
+        let dotVerts = Tessellator.tessellateIncrementalFreedrawSegment(
+            from: p0,
+            to: p0,
+            startHalfWidth: hw,
+            endHalfWidth: hw,
+            color: rgba,
+            includeStartCap: true
+        )
+        appendVerticesToLiveFreedrawBuffer(dotVerts)
+        requestRedraw()
+    }
+
+    /// Appends a single pointer/stylus sample in `O(1)` time without re-tessellating earlier stroke segments.
+    public func appendLiveFreedrawPoint(
+        _ point: CGPoint,
+        pressure: Double = 0.5,
+        simulatePressure: Bool = true
+    ) {
+        guard liveFreedrawColor.w > 0.0001, let p0 = liveFreedrawLastPoint else { return }
+        let p1 = SIMD2<Float>(Float(point.x), Float(point.y))
+        let dist = Double(simd_distance(p0, p1))
+        guard dist >= 0.2 else { return }
+
+        let effectiveP: Double
+        if simulatePressure {
+            let speedFactor = min(dist / 24.0, 1.0)
+            let targetP = 0.85 - speedFactor * 0.5
+            liveFreedrawRunningPressure = liveFreedrawRunningPressure * 0.65 + targetP * 0.35
+            effectiveP = liveFreedrawRunningPressure
+        } else {
+            effectiveP = min(max(pressure, 0.0), 1.0)
+        }
+
+        let width = max(0.75, liveFreedrawBaseWidth * (0.35 + 0.9 * effectiveP))
+        let hw1 = Float(width * 0.5)
+        let segVerts = Tessellator.tessellateIncrementalFreedrawSegment(
+            from: p0,
+            to: p1,
+            startHalfWidth: liveFreedrawLastHalfWidth,
+            endHalfWidth: hw1,
+            color: liveFreedrawColor,
+            includeStartCap: false
+        )
+        liveFreedrawLastPoint = p1
+        liveFreedrawLastHalfWidth = hw1
+        appendVerticesToLiveFreedrawBuffer(segVerts)
+        requestRedraw()
+    }
+
+    /// Clears the temporary live freedraw GPU ribbon once the finalized stroke is committed to `SceneStore`.
+    public func clearLiveFreedraw() {
+        let hadVertices = liveFreedrawVertexCount > 0
+        liveFreedrawVertexCount = 0
+        liveFreedrawLastPoint = nil
+        if hadVertices {
+            requestRedraw()
+        }
+    }
+
+    private func appendVerticesToLiveFreedrawBuffer(_ newVertices: [CanvasVertex]) {
+        guard !newVertices.isEmpty else { return }
+        let slot = liveFreedrawRingSlot
+        let needed = liveFreedrawVertexCount + newVertices.count
+        let stride = MemoryLayout<CanvasVertex>.stride
+
+        if liveFreedrawBuffers[slot] == nil || needed > liveFreedrawCapacities[slot] {
+            let newCap = max(max(liveFreedrawCapacities[slot] * 2, 4096), needed)
+            guard let newBuf = device.makeBuffer(length: newCap * stride, options: .storageModeShared) else {
+                return
+            }
+            if liveFreedrawVertexCount > 0, let oldBuf = liveFreedrawBuffers[slot] {
+                memcpy(newBuf.contents(), oldBuf.contents(), liveFreedrawVertexCount * stride)
+            }
+            liveFreedrawBuffers[slot] = newBuf
+            liveFreedrawCapacities[slot] = newCap
+        }
+
+        guard let buf = liveFreedrawBuffers[slot] else { return }
+        newVertices.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            memcpy(buf.contents().advanced(by: liveFreedrawVertexCount * stride), base, raw.count)
+        }
+        liveFreedrawVertexCount = needed
     }
 
     // MARK: - MTKViewDelegate
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
         _ = size
+        if let metalLayer = view.layer as? CAMetalLayer, metalLayer.maximumDrawableCount != 2 {
+            metalLayer.maximumDrawableCount = 2
+        }
+        requestRedraw()
     }
 
     public func draw(in view: MTKView) {
+        if let metalLayer = view.layer as? CAMetalLayer, metalLayer.maximumDrawableCount != 2 {
+            metalLayer.maximumDrawableCount = 2
+        }
         render(
             document: document,
             camera: camera,
             selectedIDs: selectedIDs,
             draftElement: draftElement,
             marqueeRect: marqueeRect,
-            in: view
+            in: view,
+            precomputedIndex: cachedSpatialIndex
         )
     }
 
@@ -202,7 +523,8 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         selectedIDs: Set<String> = [],
         draftElement: ExcalidrawElement? = nil,
         marqueeRect: CGRect? = nil,
-        in view: MTKView
+        in view: MTKView,
+        precomputedIndex: SpatialElementIndex? = nil
     ) {
         let drawableSize = view.drawableSize
         guard drawableSize.width >= 1, drawableSize.height >= 1 else { return }
@@ -240,7 +562,8 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             pixelScale: pixelScale,
             backgroundRGBA: bgRGBA,
             passDescriptor: passDescriptor,
-            commandBuffer: commandBuffer
+            commandBuffer: commandBuffer,
+            precomputedIndex: precomputedIndex
         )
 
         commandBuffer.present(drawable)
@@ -326,11 +649,15 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         pixelScale: Float,
         backgroundRGBA: SIMD4<Float>,
         passDescriptor: MTLRenderPassDescriptor,
-        commandBuffer: MTLCommandBuffer
+        commandBuffer: MTLCommandBuffer,
+        precomputedIndex: SpatialElementIndex? = nil
     ) {
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else {
             return
         }
+
+        transientRingSlot = (transientRingSlot + 1) % 3
+        transientSlotUsedVertices = 0
 
         let effectiveGridMode: CanvasGridMode
         if gridMode != .none {
@@ -382,34 +709,90 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             ? visibleSceneRect.offsetBy(dx: CGFloat(-activeDragOffset.x), dy: CGFloat(-activeDragOffset.y))
             : visibleSceneRect
 
-        let activeElements = document.activeElements
-        var elementsByID: [String: ExcalidrawElement] = [:]
-        elementsByID.reserveCapacity(activeElements.count)
-        var liveIDs: Set<String> = []
-        liveIDs.reserveCapacity(activeElements.count)
-
-        for el in activeElements {
-            elementsByID[el.id] = transientOverrides[el.id] ?? el
-            liveIDs.insert(el.id)
+        let activeElements: [ExcalidrawElement]
+        let baseElementsByID: [String: ExcalidrawElement]
+        if let precomputedIndex {
+            activeElements = precomputedIndex.activeElements
+            baseElementsByID = precomputedIndex.elementsByID
+        } else {
+            let active = document.activeElements
+            activeElements = active
+            var dict: [String: ExcalidrawElement] = [:]
+            dict.reserveCapacity(active.count)
+            for el in active {
+                dict[el.id] = el
+            }
+            baseElementsByID = dict
         }
 
-        // Prune GPU vertex & text layout caches for removed/deleted elements.
-        if !elementCache.isEmpty {
-            elementCache = elementCache.filter { liveIDs.contains($0.key) }
+        let elementsByID: [String: ExcalidrawElement]
+        if transientOverrides.isEmpty {
+            elementsByID = baseElementsByID
+        } else {
+            var merged = baseElementsByID
+            for (k, v) in transientOverrides where baseElementsByID[k] != nil {
+                merged[k] = v
+            }
+            elementsByID = merged
         }
-        if !textLayoutCache.isEmpty {
-            textLayoutCache = textLayoutCache.filter { liveIDs.contains($0.key) }
+
+        // Prune GPU vertex & text layout caches ONLY when removed/deleted keys actually exist.
+        if elementCache.keys.contains(where: { baseElementsByID[$0] == nil }) {
+            elementCache = elementCache.filter { baseElementsByID[$0.key] != nil }
+        }
+        if textLayoutCache.keys.contains(where: { baseElementsByID[$0] == nil }) {
+            textLayoutCache = textLayoutCache.filter { baseElementsByID[$0.key] != nil }
+        }
+
+        // Prepare unified static vector arena (reused with 0 allocations across pan/zoom/drag/hover/ink frames).
+        let arena = prepareStaticVectorArena(activeElements: activeElements)
+        let arenaBuffer = arena.buffer
+
+        var pendingRunKind: ArenaUniformKind?
+        var pendingRunStart: Int = 0
+        var pendingRunCount: Int = 0
+
+        func flushPendingArenaRun() {
+            guard let kind = pendingRunKind, pendingRunCount > 0, let arenaBuffer else {
+                pendingRunKind = nil
+                pendingRunCount = 0
+                return
+            }
+            encoder.setRenderPipelineState(pipelines.stroke)
+            encoder.setVertexBuffer(arenaBuffer, offset: 0, index: 0)
+            switch kind {
+            case .base:
+                encoder.setVertexBytes(&uniforms, length: MemoryLayout<CameraUniforms>.stride, index: 1)
+            case .dragged:
+                encoder.setVertexBytes(&dragUniforms, length: MemoryLayout<CameraUniforms>.stride, index: 1)
+            }
+            encoder.drawPrimitives(type: .triangle, vertexStart: pendingRunStart, vertexCount: pendingRunCount)
+            pendingRunKind = nil
+            pendingRunCount = 0
+        }
+
+        func appendArenaSlice(start: Int, count: Int, kind: ArenaUniformKind) {
+            guard count > 0 else { return }
+            if pendingRunKind == kind && (pendingRunStart + pendingRunCount) == start {
+                pendingRunCount += count
+            } else {
+                flushPendingArenaRun()
+                pendingRunKind = kind
+                pendingRunStart = start
+                pendingRunCount = count
+            }
         }
 
         let effectiveTextRasterScale = CGFloat(pixelScale) * CGFloat(max(camera.zoom, 0.5))
 
-        // 2. Render active elements in document z-order.
+        // 2. Render active elements in exact document painter's z-order, coalescing contiguous vector runs.
         for baseElement in activeElements {
             if hiddenElementIDs.contains(baseElement.id) {
                 continue
             }
 
             if let overrideEl = transientOverrides[baseElement.id] {
+                flushPendingArenaRun()
                 switch overrideEl.type {
                 case .text:
                     encodeTextElement(
@@ -445,6 +828,7 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
 
             switch baseElement.type {
             case .text:
+                flushPendingArenaRun()
                 if isDragged {
                     encodeTextElement(
                         baseElement,
@@ -470,6 +854,7 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
                 }
 
             case .image:
+                flushPendingArenaRun()
                 if isDragged {
                     encodeImageElement(
                         baseElement,
@@ -489,17 +874,21 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
                 }
 
             default:
-                let cached = cachedBuffers(for: baseElement)
-                guard cached.bounds.intersects(elementVisibleRect) else { continue }
-                if isDragged {
-                    encodeCachedBuffers(cached, uniforms: &dragUniforms, encoder: encoder)
-                } else {
-                    encodeCachedBuffers(cached, uniforms: &uniforms, encoder: encoder)
+                if let slice = arena.slicesByID[baseElement.id],
+                   slice.bounds.intersects(elementVisibleRect) {
+                    appendArenaSlice(
+                        start: slice.vertexStart,
+                        count: slice.vertexCount,
+                        kind: isDragged ? .dragged : .base
+                    )
                 }
 
                 if baseElement.type == .frame,
                    let frameName = baseElement.name,
-                   !frameName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                   !frameName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   let slice = arena.slicesByID[baseElement.id],
+                   slice.bounds.intersects(elementVisibleRect) {
+                    flushPendingArenaRun()
                     if isDragged {
                         encodeFrameTitle(
                             frameName,
@@ -520,8 +909,18 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
                 }
             }
         }
+        flushPendingArenaRun()
 
-        // 3. Render in-progress draft preview element (not cached).
+        // 3a. Render O(1) incremental live freedraw ink ribbon if active.
+        if liveFreedrawVertexCount > 0,
+           let liveBuf = liveFreedrawBuffers[liveFreedrawRingSlot] {
+            encoder.setRenderPipelineState(pipelines.stroke)
+            encoder.setVertexBuffer(liveBuf, offset: 0, index: 0)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<CameraUniforms>.stride, index: 1)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: liveFreedrawVertexCount)
+        }
+
+        // 3b. Render in-progress draft preview element (not cached).
         if let draft = draftElement, !draft.isDeleted {
             if draft.type == .text {
                 encodeTextElement(
@@ -598,9 +997,9 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         encoder.endEncoding()
     }
 
-    // MARK: - Dirty-Flag Element Buffer Cache
+    // MARK: - Dirty-Flag Element Vertex Cache & Unified Static Arena
 
-    private func cachedBuffers(for element: ExcalidrawElement) -> CachedElementBuffers {
+    private func cachedVertices(for element: ExcalidrawElement) -> CachedElementVertices {
         let key = ElementCacheKey(
             id: element.id,
             version: element.version,
@@ -616,85 +1015,161 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         let pad = CGFloat(max(element.strokeWidth * 2.0, 16.0))
         let bounds = ElementGeometry.rotatedBoundingBox(of: element).insetBy(dx: -pad, dy: -pad)
 
-        let fillBuffer: MTLBuffer? = mesh.fillVertices.isEmpty ? nil : mesh.fillVertices.withUnsafeBytes { ptr in
-            guard let base = ptr.baseAddress else { return nil }
-            return device.makeBuffer(bytes: base, length: ptr.count, options: .storageModeShared)
-        }
-        let strokeBuffer: MTLBuffer? = mesh.strokeVertices.isEmpty ? nil : mesh.strokeVertices.withUnsafeBytes { ptr in
-            guard let base = ptr.baseAddress else { return nil }
-            return device.makeBuffer(bytes: base, length: ptr.count, options: .storageModeShared)
-        }
+        var combined = ContiguousArray<CanvasVertex>()
+        combined.reserveCapacity(mesh.fillVertices.count + mesh.strokeVertices.count)
+        combined.append(contentsOf: mesh.fillVertices)
+        combined.append(contentsOf: mesh.strokeVertices)
 
-        let entry = CachedElementBuffers(
+        let entry = CachedElementVertices(
             key: key,
             bounds: bounds,
-            fillBuffer: fillBuffer,
-            fillVertexCount: mesh.fillVertices.count,
-            strokeBuffer: strokeBuffer,
-            strokeVertexCount: mesh.strokeVertices.count
+            vertices: combined
         )
         elementCache[element.id] = entry
         return entry
     }
 
-    // MARK: - Draw Helpers
+    private func prepareStaticVectorArena(activeElements: [ExcalidrawElement]) -> StaticVectorArena {
+        var keys: [ElementCacheKey] = []
+        keys.reserveCapacity(activeElements.count)
+        var resolved: [(id: String, cached: CachedElementVertices)] = []
+        resolved.reserveCapacity(activeElements.count)
 
-    private func encodeCachedBuffers(
-        _ cached: CachedElementBuffers,
-        uniforms: inout CameraUniforms,
-        encoder: MTLRenderCommandEncoder
-    ) {
-        if let fillBuf = cached.fillBuffer, cached.fillVertexCount > 0 {
-            encoder.setRenderPipelineState(pipelines.fill)
-            encoder.setVertexBuffer(fillBuf, offset: 0, index: 0)
-            encoder.setVertexBytes(&uniforms, length: MemoryLayout<CameraUniforms>.stride, index: 1)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: cached.fillVertexCount)
+        for el in activeElements {
+            if hiddenElementIDs.contains(el.id) || transientOverrides[el.id] != nil {
+                continue
+            }
+            if el.type == .text || el.type == .image {
+                continue
+            }
+            let cached = cachedVertices(for: el)
+            keys.append(cached.key)
+            resolved.append((el.id, cached))
         }
 
-        if let strokeBuf = cached.strokeBuffer, cached.strokeVertexCount > 0 {
-            encoder.setRenderPipelineState(pipelines.stroke)
-            encoder.setVertexBuffer(strokeBuf, offset: 0, index: 0)
-            encoder.setVertexBytes(&uniforms, length: MemoryLayout<CameraUniforms>.stride, index: 1)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: cached.strokeVertexCount)
+        if let existing = staticArena, existing.keys == keys {
+            return existing
         }
+
+        let totalVerts = resolved.reduce(0) { $0 + $1.cached.vertices.count }
+        guard totalVerts > 0 else {
+            let emptyArena = StaticVectorArena(keys: keys, buffer: nil, totalVertices: 0, slicesByID: [:])
+            staticArena = emptyArena
+            return emptyArena
+        }
+
+        let stride = MemoryLayout<CanvasVertex>.stride
+        guard let arenaBuf = device.makeBuffer(length: totalVerts * stride, options: .storageModeShared) else {
+            let fallback = StaticVectorArena(keys: keys, buffer: nil, totalVertices: 0, slicesByID: [:])
+            staticArena = fallback
+            return fallback
+        }
+
+        var slices: [String: StaticArenaSlice] = [:]
+        slices.reserveCapacity(resolved.count)
+        let dstBase = arenaBuf.contents()
+        var cursor = 0
+
+        for (id, cached) in resolved {
+            let count = cached.vertices.count
+            if count > 0 {
+                cached.vertices.withUnsafeBytes { raw in
+                    guard let src = raw.baseAddress else { return }
+                    memcpy(dstBase.advanced(by: cursor * stride), src, raw.count)
+                }
+            }
+            slices[id] = StaticArenaSlice(bounds: cached.bounds, vertexStart: cursor, vertexCount: count)
+            cursor += count
+        }
+
+        let built = StaticVectorArena(
+            keys: keys,
+            buffer: arenaBuf,
+            totalVertices: totalVerts,
+            slicesByID: slices
+        )
+        staticArena = built
+        return built
     }
+
+    // MARK: - Draw Helpers
 
     private func encodeTransientMesh(
         _ mesh: TessellatedMesh,
         uniforms: inout CameraUniforms,
         encoder: MTLRenderCommandEncoder
     ) {
-        if !mesh.fillVertices.isEmpty {
-            let byteCount = mesh.fillVertices.count * MemoryLayout<CanvasVertex>.stride
-            encoder.setRenderPipelineState(pipelines.fill)
-            encoder.setVertexBytes(&uniforms, length: MemoryLayout<CameraUniforms>.stride, index: 1)
-            if byteCount <= 4096 {
-                mesh.fillVertices.withUnsafeBytes { raw in
-                    guard let base = raw.baseAddress else { return }
-                    encoder.setVertexBytes(base, length: byteCount, index: 0)
-                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.fillVertices.count)
-                }
-            } else if let buf = device.makeBuffer(bytes: mesh.fillVertices, length: byteCount, options: .storageModeShared) {
-                encoder.setVertexBuffer(buf, offset: 0, index: 0)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.fillVertices.count)
-            }
-        }
+        let fillCount = mesh.fillVertices.count
+        let strokeCount = mesh.strokeVertices.count
+        let totalCount = fillCount + strokeCount
+        guard totalCount > 0 else { return }
 
-        if !mesh.strokeVertices.isEmpty {
-            let byteCount = mesh.strokeVertices.count * MemoryLayout<CanvasVertex>.stride
-            encoder.setRenderPipelineState(pipelines.stroke)
-            encoder.setVertexBytes(&uniforms, length: MemoryLayout<CameraUniforms>.stride, index: 1)
-            if byteCount <= 4096 {
+        let stride = MemoryLayout<CanvasVertex>.stride
+        let byteCount = totalCount * stride
+
+        // `pipelines.stroke` handles both Flags.fill (0) and Flags.strokeRibbon/roundCap (1, 2) identically,
+        // allowing a single pipeline bind and draw call per transient mesh.
+        encoder.setRenderPipelineState(pipelines.stroke)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<CameraUniforms>.stride, index: 1)
+
+        if byteCount <= 4096 {
+            if fillCount == 0 {
                 mesh.strokeVertices.withUnsafeBytes { raw in
                     guard let base = raw.baseAddress else { return }
                     encoder.setVertexBytes(base, length: byteCount, index: 0)
-                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.strokeVertices.count)
+                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: strokeCount)
                 }
-            } else if let buf = device.makeBuffer(bytes: mesh.strokeVertices, length: byteCount, options: .storageModeShared) {
-                encoder.setVertexBuffer(buf, offset: 0, index: 0)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.strokeVertices.count)
+            } else if strokeCount == 0 {
+                mesh.fillVertices.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    encoder.setVertexBytes(base, length: byteCount, index: 0)
+                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: fillCount)
+                }
+            } else {
+                transientScratchVertices.removeAll(keepingCapacity: true)
+                transientScratchVertices.reserveCapacity(totalCount)
+                transientScratchVertices.append(contentsOf: mesh.fillVertices)
+                transientScratchVertices.append(contentsOf: mesh.strokeVertices)
+                transientScratchVertices.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    encoder.setVertexBytes(base, length: byteCount, index: 0)
+                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: totalCount)
+                }
+            }
+            return
+        }
+
+        let slot = transientRingSlot
+        if transientRingBuffers[slot] == nil || (transientSlotUsedVertices + totalCount) > transientRingCapacities[slot] {
+            let newCap = max(max(transientRingCapacities[slot] * 2, 1024), totalCount)
+            guard let newBuf = device.makeBuffer(length: newCap * stride, options: .storageModeShared) else {
+                return
+            }
+            transientRingBuffers[slot] = newBuf
+            transientRingCapacities[slot] = newCap
+            transientSlotUsedVertices = 0
+        }
+
+        guard let ringBuf = transientRingBuffers[slot] else { return }
+        let startVertex = transientSlotUsedVertices
+        var writePtr = ringBuf.contents().advanced(by: startVertex * stride)
+        if fillCount > 0 {
+            mesh.fillVertices.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                memcpy(writePtr, base, raw.count)
+                writePtr = writePtr.advanced(by: raw.count)
             }
         }
+        if strokeCount > 0 {
+            mesh.strokeVertices.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                memcpy(writePtr, base, raw.count)
+            }
+        }
+        transientSlotUsedVertices = startVertex + totalCount
+
+        encoder.setVertexBuffer(ringBuf, offset: 0, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: startVertex, vertexCount: totalCount)
     }
 
     private func cachedTextLayout(
@@ -772,19 +1247,29 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         let quadY = layout.contentRect.midY - texSize.height * 0.5
         let quadRect = CGRect(x: quadX, y: quadY, width: texSize.width, height: texSize.height)
 
-        let alpha = Float(min(max(layout.opacity / 100.0, 0.0), 1.0))
-        let tint = SIMD4<Float>(1, 1, 1, alpha)
+        let tint = ColorParser.parseRGBA(layout.colorHex, opacityPercent: layout.opacity)
+        guard tint.w > 0.0001 else { return }
         let verts: [CanvasVertex]
         if abs(layout.angle) > 1e-6 {
             let pivot = SIMD2<Float>(Float(layout.rotationCenter.x), Float(layout.rotationCenter.y))
-            let unrotated = Tessellator.tessellateTexturedQuad(rect: quadRect, tintColor: tint, angle: 0)
+            let unrotated = Tessellator.tessellateTexturedQuad(
+                rect: quadRect,
+                tintColor: tint,
+                angle: 0,
+                flags: .alphaMaskQuad
+            )
             verts = unrotated.map { v in
                 var copy = v
                 copy.position = Tessellator.rotatePoint(v.position, around: pivot, angle: Float(layout.angle))
                 return copy
             }
         } else {
-            verts = Tessellator.tessellateTexturedQuad(rect: quadRect, tintColor: tint, angle: 0)
+            verts = Tessellator.tessellateTexturedQuad(
+                rect: quadRect,
+                tintColor: tint,
+                angle: 0,
+                flags: .alphaMaskQuad
+            )
         }
 
         encodeTexturedQuad(verts, texture: cachedTex.texture, uniforms: &uniforms, encoder: encoder)
@@ -797,6 +1282,8 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         uniforms: inout CameraUniforms,
         encoder: MTLRenderCommandEncoder
     ) {
+        let tint = ColorParser.parseRGBA(frameElement.strokeColor, opacityPercent: frameElement.opacity)
+        guard tint.w > 0.0001 else { return }
         let box = ElementGeometry.boundingBox(of: frameElement)
         guard let cachedTex = textTextureCache.textureForText(
             name,
@@ -816,11 +1303,11 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             width: cachedTex.logicalSize.width,
             height: cachedTex.logicalSize.height
         )
-        let alpha = Float(min(max(frameElement.opacity / 100.0, 0.0), 1.0))
         let verts = Tessellator.tessellateTexturedQuad(
             rect: quadRect,
-            tintColor: SIMD4<Float>(1, 1, 1, alpha),
-            angle: Float(frameElement.angle)
+            tintColor: tint,
+            angle: Float(frameElement.angle),
+            flags: .alphaMaskQuad
         )
         encodeTexturedQuad(verts, texture: cachedTex.texture, uniforms: &uniforms, encoder: encoder)
     }

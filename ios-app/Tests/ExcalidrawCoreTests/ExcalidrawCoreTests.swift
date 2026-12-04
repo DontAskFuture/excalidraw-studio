@@ -765,4 +765,150 @@ struct ExcalidrawCoreTests {
         #expect(abs((pastedPlain.y + pastedPlain.height * 0.5) - 200.0) < 1e-4)
         #expect(store.selectedElementIDs == [pastedPlain.id])
     }
+
+    // MARK: - 7. Memory & Latency Optimizations (Packed Points, Spatial Hash Grid, Diff Undo)
+
+    @Test("Contiguous packedPoints JSON parity and O(1) SpatialElementIndex hit-test/marquee parity")
+    func packedPointsAndSpatialElementIndexParity() throws {
+        var line = ExcalidrawElement.makeArrow(
+            id: "arr-packed",
+            x: 12.5,
+            y: -24.0,
+            points: [[0, 0], [45.5, 18.25], [120.0, -10.5]]
+        )
+        #expect(line.packedPoints?.count == 3)
+        #expect(line.packedPoints?[1].x == 45.5)
+        #expect(line.packedPoints?[1].y == 18.25)
+
+        line.points = [[0, 0], [80, 40]]
+        #expect(line.packedPoints?.count == 2)
+        #expect(line.packedPoints?[1].x == 80)
+
+        let data = try JSONEncoder().encode(line)
+        let decoded = try JSONDecoder().decode(ExcalidrawElement.self, from: data)
+        #expect(decoded.packedPoints == line.packedPoints)
+        #expect(decoded.points == [[0, 0], [80, 40]])
+
+        // Build a 200-element multi-quadrant board including an oversized background frame.
+        var elements: [ExcalidrawElement] = [
+            ExcalidrawElement.makeFrame(id: "huge-frame", name: "System", x: -2000, y: -2000, width: 6000, height: 6000)
+        ]
+        for i in 0..<200 {
+            let col = i % 20
+            let row = i / 20
+            let x = Double(col * 180 - 1500)
+            let y = Double(row * 140 - 700)
+            switch i % 3 {
+            case 0:
+                elements.append(
+                    ExcalidrawElement.makeRectangle(
+                        id: "el-\(i)",
+                        x: x,
+                        y: y,
+                        width: 110,
+                        height: 70,
+                        backgroundColor: "#e7f5ff"
+                    )
+                )
+            case 1:
+                elements.append(
+                    ExcalidrawElement.makeDiamond(
+                        id: "el-\(i)",
+                        x: x,
+                        y: y,
+                        width: 110,
+                        height: 80,
+                        backgroundColor: "#fff4e6"
+                    )
+                )
+            default:
+                elements.append(
+                    ExcalidrawElement.makeArrow(
+                        id: "el-\(i)",
+                        x: x,
+                        y: y,
+                        points: [[0, 0], [95, 55]]
+                    )
+                )
+            }
+        }
+
+        let index = SpatialElementIndex(elements: elements)
+        #expect(index.activeElements.count == 201)
+
+        // Probe 40 points across the board and verify 100% parity with linear hitTestTopElement.
+        for s in 0..<40 {
+            let probe = CGPoint(x: Double(s * 97 - 1600), y: Double((s * 73) % 1500 - 750))
+            let expected = ElementGeometry.hitTestTopElement(at: probe, in: elements, tolerance: 8.0)
+            let actual = index.hitTestTopElement(at: probe, tolerance: 8.0)
+            #expect(actual?.id == expected?.id)
+        }
+
+        let marquee = CGRect(x: -400, y: -200, width: 650, height: 420)
+        let indexMarqueeIDs = index.topLevelElementIDs(intersecting: marquee)
+        var bruteForceIDs: Set<String> = []
+        for el in elements where !el.isDeleted && el.containerId == nil {
+            if marquee.intersects(ElementGeometry.rotatedBoundingBox(of: el)) {
+                bruteForceIDs.insert(el.id)
+            }
+        }
+        #expect(indexMarqueeIDs == bruteForceIDs)
+        #expect(!indexMarqueeIDs.isEmpty)
+    }
+
+    @MainActor
+    @Test("SceneStore element-level diff undo stack stores O(changed) elements instead of full document copies")
+    func diffBasedUndoHistoryAndSharedAssetPool() throws {
+        var initialElements: [ExcalidrawElement] = []
+        for i in 0..<100 {
+            initialElements.append(
+                ExcalidrawElement.makeRectangle(
+                    id: "box-\(i)",
+                    x: Double(i * 20),
+                    y: 0,
+                    width: 40,
+                    height: 40
+                )
+            )
+        }
+        initialElements.append(
+            ExcalidrawElement(id: "img-node", type: .image, x: 0, y: 80, width: 120, height: 90, fileId: "asset-heavy")
+        )
+        let heavyFile = ExcalidrawBinaryFile(
+            id: "asset-heavy",
+            mimeType: "image/png",
+            dataURL: "data:image/png;base64," + String(repeating: "QUJD", count: 1024),
+            created: 1700000000
+        )
+        let store = SceneStore(
+            document: ExcalidrawDocument(elements: initialElements, files: ["asset-heavy": heavyFile]),
+            maxHistoryCount: 100
+        )
+
+        // Perform 50 single-shape edits on a 101-element board.
+        for _ in 0..<50 {
+            store.moveElements(ids: ["box-0"], dx: 3.0, dy: 2.0, recordHistory: true)
+        }
+        #expect(abs((store.document.element(withID: "box-0")?.x ?? 0) - 150.0) < 1e-6)
+        #expect(abs((store.document.element(withID: "box-0")?.y ?? 0) - 100.0) < 1e-6)
+
+        // Compacted diff undo stack must store only 1 element per step (50 total), NOT 50 * 101 = 5,050!
+        #expect(store.undoHistoryStoredElementCount == 50)
+
+        // Undo all 50 edits -> exact original position & binary asset preserved.
+        for _ in 0..<50 {
+            store.undo()
+        }
+        #expect(!store.canUndo)
+        #expect(abs(store.document.element(withID: "box-0")?.x ?? -1) < 1e-6)
+        #expect(abs(store.document.element(withID: "box-0")?.y ?? -1) < 1e-6)
+        #expect(store.document.files["asset-heavy"]?.dataURL == heavyFile.dataURL)
+
+        // Redo 20 steps -> exact intermediate state restored.
+        for _ in 0..<20 {
+            store.redo()
+        }
+        #expect(abs((store.document.element(withID: "box-0")?.x ?? 0) - 60.0) < 1e-6)
+        #expect(abs((store.document.element(withID: "box-0")?.y ?? 0) - 40.0) < 1e-6)
+    }
 }
