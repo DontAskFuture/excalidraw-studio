@@ -418,6 +418,42 @@ struct ExcalidrawRendererTests {
         #expect(renderer.textTextureCache.cachedTextCount == 1)
     }
 
+    @Test
+    @MainActor
+    func gpuLiveDragTranslatesElementsWithZeroCacheMisses() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let renderer = try #require(MetalCanvasRenderer(device: device))
+        let doc = makeRichTestDocument()
+        let camera = CanvasCamera(scrollX: 0, scrollY: 0, zoom: 1.0)
+        let viewport = CGSize(width: 800, height: 500)
+
+        // Warm caches on frame 1.
+        _ = try #require(renderer.renderToTexture(document: doc, camera: camera, size: viewport, scale: 1.0))
+        let missesAfterWarm = renderer.cacheMissCount
+        let cachedCount = renderer.cachedElementCount
+        #expect(cachedCount >= 5)
+
+        // Simulate 10 drag frames moving rect-api + its bound label purely on the GPU.
+        renderer.activeDragElementIDs = ["rect-api", "txt-api"]
+        for step in 1...10 {
+            renderer.activeDragOffset = SIMD2<Float>(Float(step) * 8.0, Float(step) * 5.0)
+            let tex = try #require(
+                renderer.renderToTexture(
+                    document: doc,
+                    camera: camera,
+                    size: viewport,
+                    scale: 1.0,
+                    selectedIDs: ["rect-api"]
+                )
+            )
+            #expect(metalTextureContainsNonWhitePixels(tex))
+        }
+
+        // Zero re-tessellations or MTLBuffer allocations occurred across all 10 drag frames.
+        #expect(renderer.cacheMissCount == missesAfterWarm)
+        #expect(renderer.cacheHitCount == cachedCount * 10)
+    }
+
     // MARK: - Fixtures & Pixel Inspection Helpers
 
     private func makeRichTestDocument() -> ExcalidrawDocument {

@@ -6,10 +6,19 @@ import ExcalidrawCore
 public struct InspectorView: View {
     @ObservedObject public var sceneStore: SceneStore
     public var onStyleChanged: () -> Void
+    public var onCopySelection: (() -> Void)?
+    public var onPasteClipboard: (() -> Void)?
 
-    public init(sceneStore: SceneStore, onStyleChanged: @escaping () -> Void = {}) {
+    public init(
+        sceneStore: SceneStore,
+        onStyleChanged: @escaping () -> Void = {},
+        onCopySelection: (() -> Void)? = nil,
+        onPasteClipboard: (() -> Void)? = nil
+    ) {
         self.sceneStore = sceneStore
         self.onStyleChanged = onStyleChanged
+        self.onCopySelection = onCopySelection
+        self.onPasteClipboard = onPasteClipboard
     }
 
     private var primarySelection: ExcalidrawElement? {
@@ -164,6 +173,34 @@ public struct InspectorView: View {
                 // Actions when elements are selected
                 if !sceneStore.selectedElementIDs.isEmpty {
                     Divider()
+                    if onCopySelection != nil || onPasteClipboard != nil {
+                        HStack(spacing: 8) {
+                            if let onCopySelection {
+                                Button {
+                                    onCopySelection()
+                                } label: {
+                                    Label("Copy", systemImage: "doc.on.doc")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 7)
+                                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            if let onPasteClipboard {
+                                Button {
+                                    onPasteClipboard()
+                                } label: {
+                                    Label("Paste", systemImage: "doc.on.clipboard")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 7)
+                                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
                     HStack(spacing: 8) {
                         Button {
                             _ = sceneStore.duplicateSelectedElements()
@@ -192,6 +229,18 @@ public struct InspectorView: View {
                     }
                 } else {
                     Divider()
+                    if let onPasteClipboard {
+                        Button {
+                            onPasteClipboard()
+                        } label: {
+                            Label("Paste from Clipboard", systemImage: "doc.on.clipboard")
+                                .font(.system(size: 12, weight: .medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7)
+                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                    }
                     sectionLabel("Canvas Background")
                     HStack(spacing: 6) {
                         canvasBackgroundChip(hex: "#ffffff", label: "White")

@@ -51,13 +51,45 @@ public struct TextRenderKey: Hashable, Sendable {
 /// Shared CoreText font & attributed-string builder used by both `TextTextureCache` (Metal)
 /// and `CanvasSnapshotRenderer` (CoreGraphics PNG export) so text metrics match 1:1.
 public enum ExcalidrawTypography {
-    /// Resolves an Excalidraw `fontFamily` integer into a cross-platform `CTFont`.
+    private struct FontCacheKey: Hashable {
+        let family: Int
+        let sizeTenths: Int
+    }
+
+    private final class FontCacheBox: @unchecked Sendable {
+        let lock = NSLock()
+        var entries: [FontCacheKey: CTFont] = [:]
+    }
+
+    private static let fontCache = FontCacheBox()
+
+    /// Resolves an Excalidraw `fontFamily` integer into a cached cross-platform `CTFont`.
     /// - 1: Virgil / hand-drawn
     /// - 2: Helvetica / sans-serif
     /// - 3: Cascadia / monospace
     /// - 4/5: Excalifont / Nunito / Comic Shanns
     public static func ctFont(family: Int, size: CGFloat) -> CTFont {
         let clampedSize = max(size, 4.0)
+        let key = FontCacheKey(family: family, sizeTenths: Int((clampedSize * 10.0).rounded()))
+        fontCache.lock.lock()
+        if let cached = fontCache.entries[key] {
+            fontCache.lock.unlock()
+            return cached
+        }
+        fontCache.lock.unlock()
+
+        let resolved = resolveCTFontUncached(family: family, clampedSize: clampedSize)
+
+        fontCache.lock.lock()
+        if fontCache.entries.count > 256 {
+            fontCache.entries.removeAll(keepingCapacity: true)
+        }
+        fontCache.entries[key] = resolved
+        fontCache.lock.unlock()
+        return resolved
+    }
+
+    private static func resolveCTFontUncached(family: Int, clampedSize: CGFloat) -> CTFont {
         let candidateNames: [String]
         switch family {
         case 1, 5:

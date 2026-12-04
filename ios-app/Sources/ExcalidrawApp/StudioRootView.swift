@@ -30,6 +30,7 @@ struct SceneDragReference: Codable, Transferable, Sendable {
 public struct StudioRootView: View {
     @ObservedObject public var viewModel: WorkspaceViewModel
     @ObservedObject private var sceneStore: SceneStore
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @State private var showInspector: Bool = true
@@ -94,6 +95,13 @@ public struct StudioRootView: View {
         .navigationSplitViewStyle(.balanced)
         .task {
             await viewModel.bootstrapIfNeeded()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .background || newPhase == .inactive {
+                Task {
+                    await viewModel.flushPendingAutosave()
+                }
+            }
         }
         .sheet(isPresented: $showCodeSheet) {
             CodeSyncSheetView(viewModel: viewModel)
@@ -382,6 +390,18 @@ public struct StudioRootView: View {
                 },
                 onPencilDoubleTap: {
                     viewModel.handlePencilDoubleTap()
+                },
+                onCopySelection: {
+                    _ = viewModel.copySelectedElements()
+                },
+                onCutSelection: {
+                    _ = viewModel.cutSelectedElements()
+                },
+                onPasteClipboard: { targetPoint in
+                    _ = viewModel.pasteFromClipboard(at: targetPoint)
+                },
+                canPasteClipboard: {
+                    viewModel.canPasteFromClipboard
                 }
             )
             .ignoresSafeArea(edges: [.bottom])
@@ -425,9 +445,12 @@ public struct StudioRootView: View {
 
                 HStack(alignment: .top) {
                     if showInspector {
-                        InspectorView(sceneStore: sceneStore) {
-                            viewModel.scheduleDebouncedAutosave()
-                        }
+                        InspectorView(
+                            sceneStore: sceneStore,
+                            onStyleChanged: { viewModel.scheduleDebouncedAutosave() },
+                            onCopySelection: { _ = viewModel.copySelectedElements() },
+                            onPasteClipboard: { _ = viewModel.pasteFromClipboard() }
+                        )
                         .padding(.leading, 12)
                         .padding(.top, 10)
                         .transition(.move(edge: .leading).combined(with: .opacity))

@@ -14,6 +14,16 @@ public struct ExcalidrawStudioApp: App {
             StudioRootView(viewModel: viewModel)
         }
         .commands {
+            CommandGroup(replacing: .saveItem) {
+                Button("Save Scene") {
+                    Task {
+                        await viewModel.performSaveNow(force: true)
+                    }
+                }
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(viewModel.selectedSceneSlug == nil)
+            }
+
             CommandGroup(replacing: .undoRedo) {
                 Button("Undo") {
                     viewModel.sceneStore.undo()

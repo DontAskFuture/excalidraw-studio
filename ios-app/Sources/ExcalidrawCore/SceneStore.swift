@@ -121,6 +121,25 @@ public struct CanvasCamera: Equatable, Hashable, Codable, Sendable {
     }
 }
 
+// MARK: - ExcalidrawClipboardPayload
+
+/// Portable Excalidraw clipboard payload compatible with web Excalidraw (`excalidraw/clipboard`).
+public struct ExcalidrawClipboardPayload: Codable, Equatable, Sendable {
+    public var type: String
+    public var elements: [ExcalidrawElement]
+    public var files: [String: ExcalidrawBinaryFile]?
+
+    public init(
+        type: String = "excalidraw/clipboard",
+        elements: [ExcalidrawElement],
+        files: [String: ExcalidrawBinaryFile]? = nil
+    ) {
+        self.type = type
+        self.elements = elements
+        self.files = files
+    }
+}
+
 // MARK: - SceneStore
 
 /// Central reactive canvas state store owning the active `ExcalidrawDocument`,
@@ -564,45 +583,162 @@ public final class SceneStore: ObservableObject {
 
     @discardableResult
     public func duplicateSelectedElements(offset: CGVector = CGVector(dx: 20, dy: 20)) -> [ExcalidrawElement] {
+        guard let payload = copySelectedElementsPayload() else { return [] }
+        return pasteClipboardPayload(payload, at: nil, offset: offset)
+    }
+
+    // MARK: Clipboard (Copy / Cut / Paste — Web Excalidraw Compatible)
+
+    /// Builds a portable `excalidraw/clipboard` payload containing all currently selected elements,
+    /// their bound text labels, any arrows whose both endpoints are selected (plus arrow labels),
+    /// and any referenced embedded binary files.
+    public func copySelectedElementsPayload() -> ExcalidrawClipboardPayload? {
         let originals = selectedElements
-        guard !originals.isEmpty else { return [] }
+        guard !originals.isEmpty else { return nil }
+
+        var includedIDs = Set(originals.map(\.id))
+        let active = document.activeElements
+
+        // Include bound text labels inside selected shapes.
+        for el in active {
+            if let cid = el.containerId, includedIDs.contains(cid) {
+                includedIDs.insert(el.id)
+            }
+        }
+
+        // Include arrows/lines whose BOTH endpoints belong to the copied selection (and their labels).
+        var includedArrows: Set<String> = []
+        for el in active where el.type == .arrow || el.type == .line {
+            if includedIDs.contains(el.id) { continue }
+            if let sId = el.startBinding?.elementId,
+               let eId = el.endBinding?.elementId,
+               includedIDs.contains(sId) && includedIDs.contains(eId) {
+                includedIDs.insert(el.id)
+                includedArrows.insert(el.id)
+            }
+        }
+        if !includedArrows.isEmpty {
+            for el in active {
+                if let cid = el.containerId, includedArrows.contains(cid) {
+                    includedIDs.insert(el.id)
+                }
+            }
+        }
+
+        // Preserve original document z-order.
+        let ordered = active.filter { includedIDs.contains($0.id) }
+        guard !ordered.isEmpty else { return nil }
+
+        var copiedFiles: [String: ExcalidrawBinaryFile] = [:]
+        for el in ordered {
+            if let fileId = el.fileId, let file = document.files[fileId] {
+                copiedFiles[fileId] = file
+            }
+        }
+
+        return ExcalidrawClipboardPayload(
+            elements: ordered,
+            files: copiedFiles.isEmpty ? nil : copiedFiles
+        )
+    }
+
+    /// Encodes the current selection as UTF-8 `excalidraw/clipboard` JSON data.
+    public func encodeSelectedElementsToClipboardJSON() -> Data? {
+        guard let payload = copySelectedElementsPayload() else { return nil }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try? encoder.encode(payload)
+    }
+
+    /// Copies the current selection to `excalidraw/clipboard` JSON and deletes it in one undo step.
+    public func cutSelectedElementsToClipboardJSON() -> Data? {
+        guard let data = encodeSelectedElementsToClipboardJSON() else { return nil }
+        deleteElements(ids: selectedElementIDs, recordHistory: true)
+        return data
+    }
+
+    /// Decodes clipboard JSON produced by Excalidraw Studio or web Excalidraw (`excalidraw/clipboard`,
+    /// a full `.excalidraw` document, or a raw array of `ExcalidrawElement`s).
+    public static func decodeClipboardPayload(from data: Data) -> ExcalidrawClipboardPayload? {
+        let decoder = JSONDecoder()
+        if let payload = try? decoder.decode(ExcalidrawClipboardPayload.self, from: data),
+           payload.type == "excalidraw/clipboard",
+           !payload.elements.isEmpty {
+            return payload
+        }
+        if let doc = try? decoder.decode(ExcalidrawDocument.self, from: data),
+           doc.type == "excalidraw",
+           !doc.activeElements.isEmpty {
+            return ExcalidrawClipboardPayload(
+                elements: doc.activeElements,
+                files: doc.files.isEmpty ? nil : doc.files
+            )
+        }
+        if let elements = try? decoder.decode([ExcalidrawElement].self, from: data),
+           !elements.isEmpty {
+            return ExcalidrawClipboardPayload(elements: elements)
+        }
+        return nil
+    }
+
+    /// Pastes a decoded clipboard payload with freshly remapped element IDs and bindings.
+    ///
+    /// - Parameters:
+    ///   - payload: Decoded Excalidraw clipboard payload.
+    ///   - centerScenePoint: Optional target center in scene coordinates (e.g. cursor position or
+    ///     viewport center). When `nil`, shifts elements by `offset`.
+    ///   - offset: Fallback translation vector applied when `centerScenePoint` is `nil`.
+    @discardableResult
+    public func pasteClipboardPayload(
+        _ payload: ExcalidrawClipboardPayload,
+        at centerScenePoint: CGPoint? = nil,
+        offset: CGVector = CGVector(dx: 24, dy: 24)
+    ) -> [ExcalidrawElement] {
+        let activeSource = payload.elements.filter { !$0.isDeleted }
+        guard !activeSource.isEmpty else { return [] }
 
         pushUndoSnapshot()
         let nowMs = ExcalidrawElement.currentTimestampMs()
 
-        // Include bound text elements of selected containers.
-        let selectedSet = Set(originals.map(\.id))
-        var toClone = originals
-        for el in document.activeElements {
-            if let cid = el.containerId, selectedSet.contains(cid), !selectedSet.contains(el.id) {
-                toClone.append(el)
-            }
+        let dx: Double
+        let dy: Double
+        if let targetCenter = centerScenePoint,
+           let bounds = ElementGeometry.sceneBounds(of: activeSource) {
+            dx = Double(targetCenter.x - bounds.midX)
+            dy = Double(targetCenter.y - bounds.midY)
+        } else {
+            dx = Double(offset.dx)
+            dy = Double(offset.dy)
         }
 
         var idMap: [String: String] = [:]
-        for el in toClone {
+        idMap.reserveCapacity(activeSource.count)
+        for el in activeSource {
             idMap[el.id] = UUID().uuidString
         }
 
         var clones: [ExcalidrawElement] = []
-        clones.reserveCapacity(toClone.count)
-        for orig in toClone {
+        clones.reserveCapacity(activeSource.count)
+        for orig in activeSource {
             var copy = orig
             copy.id = idMap[orig.id] ?? UUID().uuidString
-            copy.x += Double(offset.dx)
-            copy.y += Double(offset.dy)
+            copy.x += dx
+            copy.y += dy
             copy.seed = ExcalidrawElement.randomSeed()
             copy.version = 1
             copy.versionNonce = (copy.seed &+ 17) & 0x7FFF_FFFF
             copy.updated = nowMs
+            copy.isDeleted = false
+
             if let cid = copy.containerId {
                 copy.containerId = idMap[cid]
             }
             if let bound = copy.boundElements {
-                copy.boundElements = bound.compactMap { item in
+                let remapped = bound.compactMap { item -> BoundElement? in
                     guard let mapped = idMap[item.id] else { return nil }
                     return BoundElement(id: mapped, type: item.type)
                 }
+                copy.boundElements = remapped.isEmpty ? nil : remapped
             }
             if var sb = copy.startBinding {
                 if let mapped = idMap[sb.elementId] {
@@ -623,10 +759,49 @@ public final class SceneStore: ObservableObject {
             clones.append(copy)
         }
 
+        if let copiedFiles = payload.files {
+            for (fileId, file) in copiedFiles where document.files[fileId] == nil {
+                document.files[fileId] = file
+            }
+        }
+
         document.elements.append(contentsOf: clones)
         selectedElementIDs = Set(clones.filter { $0.containerId == nil }.map(\.id))
         isDirty = true
         return clones
+    }
+
+    /// Pastes plain text onto the canvas as a new standalone text element centered at `centerScenePoint`.
+    @discardableResult
+    public func pastePlainText(
+        _ rawText: String,
+        at centerScenePoint: CGPoint,
+        measuredSize: CGSize? = nil
+    ) -> ExcalidrawElement? {
+        let normalized = rawText.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        guard !normalized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+
+        let size = measuredSize ?? ExcalidrawElement.estimateTextSize(
+            text: normalized,
+            fontSize: activeFontSize
+        )
+        let textEl = ExcalidrawElement.makeText(
+            text: normalized,
+            x: Double(centerScenePoint.x) - Double(size.width) * 0.5,
+            y: Double(centerScenePoint.y) - Double(size.height) * 0.5,
+            width: Double(size.width),
+            height: Double(size.height),
+            strokeColor: activeStrokeColor,
+            fontSize: activeFontSize,
+            fontFamily: 5,
+            textAlign: TextAlign.left.rawValue,
+            opacity: activeOpacity
+        )
+        addElement(textEl, select: true, recordHistory: true)
+        return textEl
     }
 
     public func updateStyleOfSelectedElements(

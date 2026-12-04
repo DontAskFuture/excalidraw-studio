@@ -6,9 +6,32 @@ import SwiftUI
 
 @MainActor
 final class ExcalidrawMacAppDelegate: NSObject, NSApplicationDelegate {
+    weak var viewModel: WorkspaceViewModel?
+    private var isFlushingBeforeTerminate: Bool = false
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationWillResignActive(_ notification: Notification) {
+        guard let vm = viewModel, vm.hasUnsavedChanges else { return }
+        Task {
+            await vm.flushPendingAutosave()
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // When idle (no unsaved edits), quit immediately with zero delay or disk I/O.
+        guard let vm = viewModel, vm.hasUnsavedChanges, !isFlushingBeforeTerminate else {
+            return .terminateNow
+        }
+        isFlushingBeforeTerminate = true
+        Task { @MainActor in
+            await vm.flushPendingAutosave()
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -25,6 +48,9 @@ struct ExcalidrawStudioMacMain: App {
         WindowGroup("Excalidraw Studio") {
             StudioRootView(viewModel: viewModel)
                 .frame(minWidth: 960, minHeight: 620)
+                .onAppear {
+                    appDelegate.viewModel = viewModel
+                }
         }
         .defaultSize(width: 1360, height: 860)
         .windowToolbarStyle(.unified)
@@ -40,6 +66,14 @@ struct ExcalidrawStudioMacMain: App {
                     }
                 }
                 .keyboardShortcut("n", modifiers: .command)
+
+                Button("Save Scene") {
+                    Task {
+                        await viewModel.performSaveNow(force: true)
+                    }
+                }
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(viewModel.selectedSceneSlug == nil)
 
                 Divider()
 

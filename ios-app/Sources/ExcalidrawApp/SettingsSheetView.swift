@@ -176,6 +176,17 @@ public struct SettingsSheetView: View {
                         Text("Dots").tag(CanvasGridMode.dots)
                         Text("Lines").tag(CanvasGridMode.lines)
                     }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Picker("Autosave", selection: $viewModel.autosaveInterval) {
+                            ForEach(AutosaveInterval.allCases) { option in
+                                Text(option.displayName).tag(option)
+                            }
+                        }
+                        Text("Only runs while you have unsaved edits—zero timers or disk writes when idle. Also saves on ⌘S, scene switch, and app quit.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 } header: {
                     #if os(macOS)
                     Text("Canvas Preferences")

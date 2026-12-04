@@ -46,6 +46,10 @@ let package = Package(
         .testTarget(
             name: "ExcalidrawSyncTests",
             dependencies: ["ExcalidrawSync", "ExcalidrawCore"]
+        ),
+        .testTarget(
+            name: "ExcalidrawAppTests",
+            dependencies: ["ExcalidrawApp", "ExcalidrawCore", "ExcalidrawSync"]
         )
     ]
 )

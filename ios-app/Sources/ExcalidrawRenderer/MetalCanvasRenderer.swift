@@ -48,12 +48,31 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
     public let commandQueue: MTLCommandQueue
     public let textTextureCache: TextTextureCache
 
+    private struct TextLayoutCacheKey: Equatable {
+        let version: Int
+        let versionNonce: Int
+        let containerId: String?
+        let containerVersion: Int
+        let containerVersionNonce: Int
+    }
+
+    private struct CachedTextLayout {
+        let key: TextLayoutCacheKey
+        let layout: ResolvedTextLayout?
+    }
+
     // MARK: - Mutable Scene State (used by MTKViewDelegate draw loop)
 
     public var document: ExcalidrawDocument = .empty()
     public var camera: CanvasCamera = CanvasCamera()
     public var selectedIDs: Set<String> = []
     public var hiddenElementIDs: Set<String> = []
+    /// Element IDs translated purely on the GPU by `activeDragOffset` (zero re-tessellation during drag).
+    public var activeDragElementIDs: Set<String> = []
+    /// Live scene-space translation applied on the GPU to `activeDragElementIDs` and their selection box.
+    public var activeDragOffset: SIMD2<Float> = .zero
+    /// Live transient element overrides (used for rubber-banding bound arrows, resizing, or rotating at 120Hz).
+    public var transientOverrides: [String: ExcalidrawElement] = [:]
     public var draftElement: ExcalidrawElement?
     public var marqueeRect: CGRect?
     public var gridMode: CanvasGridMode = .none
@@ -73,6 +92,7 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
     private let samplerState: MTLSamplerState
     private var pipelines: PipelineBundle
     private var elementCache: [String: CachedElementBuffers] = [:]
+    private var textLayoutCache: [String: CachedTextLayout] = [:]
 
     // MARK: - Initialization
 
@@ -150,6 +170,7 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
     /// Clears all cached element vertex buffers and CoreText glyph textures.
     public func invalidateCache() {
         elementCache.removeAll()
+        textLayoutCache.removeAll()
         textTextureCache.removeAll()
         cacheHitCount = 0
         cacheMissCount = 0
@@ -339,6 +360,14 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             backgroundColor: backgroundRGBA
         )
 
+        let hasLiveDrag = !activeDragElementIDs.isEmpty
+            && (abs(activeDragOffset.x) > 1e-6 || abs(activeDragOffset.y) > 1e-6)
+        var dragUniforms = uniforms
+        if hasLiveDrag {
+            dragUniforms.scrollX += activeDragOffset.x
+            dragUniforms.scrollY += activeDragOffset.y
+        }
+
         // 1. Optional dot / line grid pass.
         if effectiveGridMode != .none {
             encoder.setRenderPipelineState(pipelines.grid)
@@ -349,6 +378,9 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         // Compute visible scene frustum with generous margin for stroke widths & arrowheads.
         let visibleMargin = CGFloat(64.0 / max(camera.zoom, 0.1))
         let visibleSceneRect = camera.sceneRect(for: viewportSize).insetBy(dx: -visibleMargin, dy: -visibleMargin)
+        let draggedVisibleSceneRect = hasLiveDrag
+            ? visibleSceneRect.offsetBy(dx: CGFloat(-activeDragOffset.x), dy: CGFloat(-activeDragOffset.y))
+            : visibleSceneRect
 
         let activeElements = document.activeElements
         var elementsByID: [String: ExcalidrawElement] = [:]
@@ -357,58 +389,134 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         liveIDs.reserveCapacity(activeElements.count)
 
         for el in activeElements {
-            elementsByID[el.id] = el
+            elementsByID[el.id] = transientOverrides[el.id] ?? el
             liveIDs.insert(el.id)
         }
 
-        // Prune GPU vertex caches for removed/deleted elements.
+        // Prune GPU vertex & text layout caches for removed/deleted elements.
         if !elementCache.isEmpty {
             elementCache = elementCache.filter { liveIDs.contains($0.key) }
+        }
+        if !textLayoutCache.isEmpty {
+            textLayoutCache = textLayoutCache.filter { liveIDs.contains($0.key) }
         }
 
         let effectiveTextRasterScale = CGFloat(pixelScale) * CGFloat(max(camera.zoom, 0.5))
 
         // 2. Render active elements in document z-order.
-        for element in activeElements {
-            if hiddenElementIDs.contains(element.id) {
+        for baseElement in activeElements {
+            if hiddenElementIDs.contains(baseElement.id) {
                 continue
             }
-            switch element.type {
-            case .text:
-                encodeTextElement(
-                    element,
-                    elementsByID: elementsByID,
-                    visibleRect: visibleSceneRect,
-                    rasterScale: effectiveTextRasterScale,
-                    backgroundRGBA: backgroundRGBA,
-                    uniforms: &uniforms,
-                    encoder: encoder
-                )
 
-            case .image:
-                encodeImageElement(
-                    element,
-                    files: document.files,
-                    visibleRect: visibleSceneRect,
-                    uniforms: &uniforms,
-                    encoder: encoder
-                )
-
-            default:
-                let cached = cachedBuffers(for: element)
-                guard cached.bounds.intersects(visibleSceneRect) else { continue }
-                encodeCachedBuffers(cached, uniforms: &uniforms, encoder: encoder)
-
-                if element.type == .frame,
-                   let frameName = element.name,
-                   !frameName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    encodeFrameTitle(
-                        frameName,
-                        frameElement: element,
+            if let overrideEl = transientOverrides[baseElement.id] {
+                switch overrideEl.type {
+                case .text:
+                    encodeTextElement(
+                        overrideEl,
+                        elementsByID: elementsByID,
+                        visibleRect: visibleSceneRect,
                         rasterScale: effectiveTextRasterScale,
+                        backgroundRGBA: backgroundRGBA,
+                        useLayoutCache: false,
                         uniforms: &uniforms,
                         encoder: encoder
                     )
+                case .image:
+                    encodeImageElement(
+                        overrideEl,
+                        files: document.files,
+                        visibleRect: visibleSceneRect,
+                        uniforms: &uniforms,
+                        encoder: encoder
+                    )
+                default:
+                    let pad = CGFloat(max(overrideEl.strokeWidth * 2.0, 16.0))
+                    let bounds = ElementGeometry.rotatedBoundingBox(of: overrideEl).insetBy(dx: -pad, dy: -pad)
+                    guard bounds.intersects(visibleSceneRect) else { continue }
+                    let mesh = Tessellator.tessellate(element: overrideEl)
+                    encodeTransientMesh(mesh, uniforms: &uniforms, encoder: encoder)
+                }
+                continue
+            }
+
+            let isDragged = hasLiveDrag && activeDragElementIDs.contains(baseElement.id)
+            let elementVisibleRect = isDragged ? draggedVisibleSceneRect : visibleSceneRect
+
+            switch baseElement.type {
+            case .text:
+                if isDragged {
+                    encodeTextElement(
+                        baseElement,
+                        elementsByID: elementsByID,
+                        visibleRect: elementVisibleRect,
+                        rasterScale: effectiveTextRasterScale,
+                        backgroundRGBA: backgroundRGBA,
+                        useLayoutCache: true,
+                        uniforms: &dragUniforms,
+                        encoder: encoder
+                    )
+                } else {
+                    encodeTextElement(
+                        baseElement,
+                        elementsByID: elementsByID,
+                        visibleRect: elementVisibleRect,
+                        rasterScale: effectiveTextRasterScale,
+                        backgroundRGBA: backgroundRGBA,
+                        useLayoutCache: true,
+                        uniforms: &uniforms,
+                        encoder: encoder
+                    )
+                }
+
+            case .image:
+                if isDragged {
+                    encodeImageElement(
+                        baseElement,
+                        files: document.files,
+                        visibleRect: elementVisibleRect,
+                        uniforms: &dragUniforms,
+                        encoder: encoder
+                    )
+                } else {
+                    encodeImageElement(
+                        baseElement,
+                        files: document.files,
+                        visibleRect: elementVisibleRect,
+                        uniforms: &uniforms,
+                        encoder: encoder
+                    )
+                }
+
+            default:
+                let cached = cachedBuffers(for: baseElement)
+                guard cached.bounds.intersects(elementVisibleRect) else { continue }
+                if isDragged {
+                    encodeCachedBuffers(cached, uniforms: &dragUniforms, encoder: encoder)
+                } else {
+                    encodeCachedBuffers(cached, uniforms: &uniforms, encoder: encoder)
+                }
+
+                if baseElement.type == .frame,
+                   let frameName = baseElement.name,
+                   !frameName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if isDragged {
+                        encodeFrameTitle(
+                            frameName,
+                            frameElement: baseElement,
+                            rasterScale: effectiveTextRasterScale,
+                            uniforms: &dragUniforms,
+                            encoder: encoder
+                        )
+                    } else {
+                        encodeFrameTitle(
+                            frameName,
+                            frameElement: baseElement,
+                            rasterScale: effectiveTextRasterScale,
+                            uniforms: &uniforms,
+                            encoder: encoder
+                        )
+                    }
                 }
             }
         }
@@ -422,6 +530,7 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
                     visibleRect: visibleSceneRect,
                     rasterScale: effectiveTextRasterScale,
                     backgroundRGBA: backgroundRGBA,
+                    useLayoutCache: false,
                     uniforms: &uniforms,
                     encoder: encoder
                 )
@@ -433,13 +542,39 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
 
         // 4. Selection bounding box, 8 resize handles, rotation knob, and drag marquee.
         if !selectedIDs.isEmpty || marqueeRect != nil {
-            let selectionMesh = Tessellator.tessellateSelection(
-                elements: activeElements,
-                selectedIDs: selectedIDs,
-                zoom: Float(camera.zoom),
-                marqueeRect: marqueeRect
-            )
-            encodeTransientMesh(selectionMesh, uniforms: &uniforms, encoder: encoder)
+            let selectionSourceElements: [ExcalidrawElement]
+            if transientOverrides.isEmpty {
+                selectionSourceElements = activeElements
+            } else {
+                selectionSourceElements = activeElements.map { transientOverrides[$0.id] ?? $0 }
+            }
+
+            if hasLiveDrag && !selectedIDs.isEmpty && selectedIDs.allSatisfy({ activeDragElementIDs.contains($0) }) {
+                let selectionMesh = Tessellator.tessellateSelection(
+                    elements: selectionSourceElements,
+                    selectedIDs: selectedIDs,
+                    zoom: Float(camera.zoom),
+                    marqueeRect: nil
+                )
+                encodeTransientMesh(selectionMesh, uniforms: &dragUniforms, encoder: encoder)
+                if let marqueeRect {
+                    let marqueeMesh = Tessellator.tessellateSelection(
+                        elements: [],
+                        selectedIDs: [],
+                        zoom: Float(camera.zoom),
+                        marqueeRect: marqueeRect
+                    )
+                    encodeTransientMesh(marqueeMesh, uniforms: &uniforms, encoder: encoder)
+                }
+            } else {
+                let selectionMesh = Tessellator.tessellateSelection(
+                    elements: selectionSourceElements,
+                    selectedIDs: selectedIDs,
+                    zoom: Float(camera.zoom),
+                    marqueeRect: marqueeRect
+                )
+                encodeTransientMesh(selectionMesh, uniforms: &uniforms, encoder: encoder)
+            }
         }
 
         // 5. Optional Apple Pencil hover cursor ring.
@@ -562,16 +697,41 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         }
     }
 
+    private func cachedTextLayout(
+        for element: ExcalidrawElement,
+        elementsByID: [String: ExcalidrawElement],
+        useCache: Bool
+    ) -> ResolvedTextLayout? {
+        guard useCache else {
+            return Tessellator.resolveTextLayout(for: element, elementsByID: elementsByID)
+        }
+        let container = element.containerId.flatMap { elementsByID[$0] }
+        let key = TextLayoutCacheKey(
+            version: element.version,
+            versionNonce: element.versionNonce,
+            containerId: container?.id,
+            containerVersion: container?.version ?? 0,
+            containerVersionNonce: container?.versionNonce ?? 0
+        )
+        if let cached = textLayoutCache[element.id], cached.key == key {
+            return cached.layout
+        }
+        let resolved = Tessellator.resolveTextLayout(for: element, elementsByID: elementsByID)
+        textLayoutCache[element.id] = CachedTextLayout(key: key, layout: resolved)
+        return resolved
+    }
+
     private func encodeTextElement(
         _ element: ExcalidrawElement,
         elementsByID: [String: ExcalidrawElement],
         visibleRect: CGRect,
         rasterScale: CGFloat,
         backgroundRGBA: SIMD4<Float>,
+        useLayoutCache: Bool = true,
         uniforms: inout CameraUniforms,
         encoder: MTLRenderCommandEncoder
     ) {
-        guard let layout = Tessellator.resolveTextLayout(for: element, elementsByID: elementsByID) else {
+        guard let layout = cachedTextLayout(for: element, elementsByID: elementsByID, useCache: useLayoutCache) else {
             return
         }
         guard layout.contentRect.insetBy(dx: -16, dy: -16).intersects(visibleRect) else {

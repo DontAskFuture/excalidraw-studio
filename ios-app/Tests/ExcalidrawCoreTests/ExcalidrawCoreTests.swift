@@ -702,4 +702,67 @@ struct ExcalidrawCoreTests {
         #expect(store.document.elements.count == 2)
         #expect(!store.isDirty)
     }
+
+    @MainActor
+    @Test("SceneStore copy, cut, paste remaps bound labels/arrows and supports plain text paste")
+    func sceneStoreCopyCutPasteShapesAndText() throws {
+        let store = SceneStore()
+        var boxA = ExcalidrawElement.makeRectangle(id: "A", x: 0, y: 0, width: 120, height: 60)
+        boxA.boundElements = [
+            BoundElement(id: "txt-A", type: "text"),
+            BoundElement(id: "arr-AB", type: "arrow")
+        ]
+        let txtA = ExcalidrawElement.makeText(id: "txt-A", text: "Service A", x: 20, y: 20, containerId: "A")
+        var boxB = ExcalidrawElement.makeRectangle(id: "B", x: 240, y: 0, width: 120, height: 60)
+        boxB.boundElements = [BoundElement(id: "arr-AB", type: "arrow")]
+        let arrAB = ExcalidrawElement.makeArrow(
+            id: "arr-AB",
+            x: 126,
+            y: 30,
+            points: [[0, 0], [108, 0]],
+            startBinding: ElementBinding(elementId: "A", focus: 0, gap: 6),
+            endBinding: ElementBinding(elementId: "B", focus: 0, gap: 6)
+        )
+        store.addElements([boxA, txtA, boxB, arrAB], select: false)
+        store.selectedElementIDs = ["A", "B"]
+
+        // Copy both boxes -> includes bound label txt-A AND connecting arrow arr-AB in portable JSON.
+        let jsonData = try #require(store.encodeSelectedElementsToClipboardJSON())
+        let decoded = try #require(SceneStore.decodeClipboardPayload(from: jsonData))
+        #expect(decoded.type == "excalidraw/clipboard")
+        #expect(decoded.elements.count == 4)
+
+        // Paste centered at (500, 400) -> all IDs remapped, bindings preserved internally, top-level selected.
+        let pasted = store.pasteClipboardPayload(decoded, at: CGPoint(x: 500, y: 400))
+        #expect(pasted.count == 4)
+        let originalIDs: Set<String> = ["A", "txt-A", "B", "arr-AB"]
+        for el in pasted {
+            #expect(!originalIDs.contains(el.id))
+        }
+        let pastedRects = pasted.filter { $0.type == .rectangle }
+        let pastedText = try #require(pasted.first(where: { $0.type == .text }))
+        let pastedArrow = try #require(pasted.first(where: { $0.type == .arrow }))
+        #expect(pastedRects.count == 2)
+        #expect(pastedRects.contains(where: { $0.id == pastedText.containerId }))
+        #expect(pastedRects.contains(where: { $0.id == pastedArrow.startBinding?.elementId }))
+        #expect(pastedRects.contains(where: { $0.id == pastedArrow.endBinding?.elementId }))
+        #expect(store.selectedElementIDs == Set([pastedRects[0].id, pastedRects[1].id, pastedArrow.id]))
+
+        // Cut removes newly pasted elements cleanly in one undoable step.
+        let cutData = try #require(store.cutSelectedElementsToClipboardJSON())
+        #expect(SceneStore.decodeClipboardPayload(from: cutData)?.elements.count == 4)
+        #expect(store.document.activeElements.count == 4) // only originals remain
+
+        // Undo restores the cut elements.
+        store.undo()
+        #expect(store.document.activeElements.count == 8)
+
+        // Plain-text paste creates a new standalone text element centered at target point.
+        let pastedPlain = try #require(store.pastePlainText("Hello\nWorld", at: CGPoint(x: 300, y: 200)))
+        #expect(pastedPlain.type == .text)
+        #expect(pastedPlain.text == "Hello\nWorld")
+        #expect(abs((pastedPlain.x + pastedPlain.width * 0.5) - 300.0) < 1e-4)
+        #expect(abs((pastedPlain.y + pastedPlain.height * 0.5) - 200.0) < 1e-4)
+        #expect(store.selectedElementIDs == [pastedPlain.id])
+    }
 }

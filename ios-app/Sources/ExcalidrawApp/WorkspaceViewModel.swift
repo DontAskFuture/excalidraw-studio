@@ -6,7 +6,38 @@ import ExcalidrawSync
 import Foundation
 import SwiftUI
 
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
+
 // MARK: - Supporting Types
+
+public enum AutosaveInterval: Int, CaseIterable, Identifiable, Sendable {
+    case off = 0
+    case twoSeconds = 2
+    case fiveSeconds = 5
+    case tenSeconds = 10
+    case thirtySeconds = 30
+
+    public var id: Int { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: return "Manual (⌘S only)"
+        case .twoSeconds: return "Every 2s"
+        case .fiveSeconds: return "Every 5s (Default)"
+        case .tenSeconds: return "Every 10s"
+        case .thirtySeconds: return "Every 30s"
+        }
+    }
+
+    public var nanoseconds: UInt64? {
+        guard rawValue > 0 else { return nil }
+        return UInt64(rawValue) * 1_000_000_000
+    }
+}
 
 public enum WorkspaceMode: String, CaseIterable, Identifiable, Sendable {
     case local
@@ -142,6 +173,7 @@ public final class WorkspaceViewModel: ObservableObject {
         static let remoteServerURL = "excalidraw.studio.remoteServerURL"
         static let applePencilOnly = "excalidraw.studio.applePencilOnly"
         static let gridMode = "excalidraw.studio.gridMode"
+        static let autosaveInterval = "excalidraw.studio.autosaveInterval"
     }
 
     public nonisolated static let defaultRemoteURL = "http://127.0.0.1:3001"
@@ -163,6 +195,12 @@ public final class WorkspaceViewModel: ObservableObject {
     }
     @Published public var gridMode: CanvasGridMode {
         didSet { userDefaults.set(Int(gridMode.rawValue), forKey: DefaultsKey.gridMode) }
+    }
+    @Published public var autosaveInterval: AutosaveInterval {
+        didSet {
+            userDefaults.set(autosaveInterval.rawValue, forKey: DefaultsKey.autosaveInterval)
+            rescheduleAutosaveForIntervalChange()
+        }
     }
 
     @Published public private(set) var projects: [ProjectSummary] = []
@@ -193,10 +231,16 @@ public final class WorkspaceViewModel: ObservableObject {
     // Tool Memory (for Apple Pencil double-tap eraser toggle)
     public private(set) var lastNonEraserTool: ToolType = .freedraw
 
+    // Clipboard Paste Stagger Tracking
+    private var lastClipboardSignature: String?
+    private var lastCopiedSceneKey: String?
+    private var consecutivePasteCount: Int = 0
+
     // MARK: Private Tasks & Subscriptions
 
     private var cancellables: Set<AnyCancellable> = []
     private var autosaveTask: Task<Void, Never>?
+    private var inFlightSaveTask: Task<Void, Never>?
     private var liveEventsTask: Task<Void, Never>?
     private var connectionStateTask: Task<Void, Never>?
     private var liveToastTask: Task<Void, Never>?
@@ -206,28 +250,47 @@ public final class WorkspaceViewModel: ObservableObject {
 
     private var hasInjectedClient: Bool = false
 
-    private let autosaveDelayNanoseconds: UInt64 = 400_000_000 // 400ms debounced atomic autosave
+    /// Monotonic edit counter vs. last successfully persisted revision so edits made while a save
+    /// is in flight are never mistakenly marked clean, and idle scenes never wake any timer.
+    private var editRevision: UInt64 = 0
+    private var savedEditRevision: UInt64 = 0
+    private let autosaveDelayOverrideNanoseconds: UInt64?
+
+    /// True whenever the active scene has unpersisted edits.
+    public var hasUnsavedChanges: Bool {
+        editRevision != savedEditRevision || sceneStore.isDirty
+    }
+
+    /// True only while a one-shot dirty-gated autosave timer is actively counting down.
+    public var hasScheduledAutosaveTimer: Bool {
+        autosaveTask != nil
+    }
 
     // MARK: Initialization
 
     public init(
         sceneStore: SceneStore? = nil,
         userDefaults: UserDefaults = .standard,
-        initialClient: (any StudioWorkspaceClient)? = nil
+        initialClient: (any StudioWorkspaceClient)? = nil,
+        autosaveDelayOverrideNanoseconds: UInt64? = nil
     ) {
         self.sceneStore = sceneStore ?? SceneStore()
         self.userDefaults = userDefaults
+        self.autosaveDelayOverrideNanoseconds = autosaveDelayOverrideNanoseconds
 
         let savedModeRaw = userDefaults.string(forKey: DefaultsKey.workspaceMode) ?? WorkspaceMode.local.rawValue
         let savedMode = WorkspaceMode(rawValue: savedModeRaw) ?? .local
         let savedURL = userDefaults.string(forKey: DefaultsKey.remoteServerURL) ?? Self.defaultRemoteURL
         let savedPencilOnly = userDefaults.object(forKey: DefaultsKey.applePencilOnly) as? Bool ?? true
         let savedGridRaw = userDefaults.object(forKey: DefaultsKey.gridMode) as? Int ?? Int(CanvasGridMode.dots.rawValue)
+        let savedIntervalRaw = userDefaults.object(forKey: DefaultsKey.autosaveInterval) as? Int
+        let savedInterval = savedIntervalRaw.flatMap(AutosaveInterval.init(rawValue:)) ?? .fiveSeconds
 
         self.workspaceMode = savedMode
         self.remoteServerURL = savedURL
         self.applePencilOnlyDrawing = savedPencilOnly
         self.gridMode = CanvasGridMode(rawValue: UInt32(savedGridRaw)) ?? .dots
+        self.autosaveInterval = savedInterval
 
         if let initialClient {
             self.client = initialClient
@@ -286,17 +349,8 @@ public final class WorkspaceViewModel: ObservableObject {
             .dropFirst()
             .sink { [weak self] _ in
                 guard let self else { return }
-                if !self.isSuppressingAutosave && self.sceneStore.isDirty {
-                    self.scheduleDebouncedAutosave()
-                }
-            }
-            .store(in: &cancellables)
-
-        sceneStore.$isDirty
-            .sink { [weak self] dirty in
-                guard let self else { return }
-                if dirty && !self.isSuppressingAutosave {
-                    self.scheduleDebouncedAutosave()
+                if !self.isSuppressingAutosave {
+                    self.recordLocalEditAndScheduleAutosave()
                 }
             }
             .store(in: &cancellables)
@@ -404,6 +458,7 @@ public final class WorkspaceViewModel: ObservableObject {
                     isSuppressingAutosave = true
                     sceneStore.loadDocument(.empty())
                     isSuppressingAutosave = false
+                    resetDirtyTrackingForCleanLoad()
                 }
             } else if let proj = selectedProjectSlug, let scene = selectedSceneSlug {
                 let stillExists = loadedProjects
@@ -441,6 +496,7 @@ public final class WorkspaceViewModel: ObservableObject {
             isSuppressingAutosave = true
             sceneStore.loadDocument(doc, resetHistory: true, preserveViewport: false)
             isSuppressingAutosave = false
+            resetDirtyTrackingForCleanLoad()
 
             if viewportSize.width > 0 && viewportSize.height > 0 &&
                 doc.appState.scrollX == nil && doc.appState.scrollY == nil {
@@ -583,55 +639,128 @@ public final class WorkspaceViewModel: ObservableObject {
         }
     }
 
-    // MARK: Debounced Atomic Autosave (400ms)
+    // MARK: Dirty-Gated Atomic Autosave (Default 5s; Zero Timers / Zero Writes When Idle)
 
-    public func scheduleDebouncedAutosave() {
-        guard selectedProjectSlug != nil, selectedSceneSlug != nil else { return }
+    private func effectiveAutosaveNanoseconds() -> UInt64? {
+        guard autosaveInterval != .off else { return nil }
+        return autosaveDelayOverrideNanoseconds ?? autosaveInterval.nanoseconds
+    }
+
+    private func resetDirtyTrackingForCleanLoad() {
         autosaveTask?.cancel()
+        autosaveTask = nil
+        savedEditRevision = editRevision
+    }
+
+    private func recordLocalEditAndScheduleAutosave() {
+        editRevision &+= 1
+        scheduleAutosaveIfNeeded()
+    }
+
+    private func rescheduleAutosaveForIntervalChange() {
+        autosaveTask?.cancel()
+        autosaveTask = nil
+        if hasUnsavedChanges {
+            scheduleAutosaveIfNeeded()
+        }
+    }
+
+    /// Marks the active scene as having a local edit and ensures a single one-shot autosave
+    /// countdown is running (never spawning redundant timers and never running when idle).
+    public func scheduleDebouncedAutosave() {
+        recordLocalEditAndScheduleAutosave()
+    }
+
+    private func scheduleAutosaveIfNeeded() {
+        guard selectedProjectSlug != nil,
+              selectedSceneSlug != nil,
+              hasUnsavedChanges,
+              !isSaving,
+              let delayNs = effectiveAutosaveNanoseconds() else {
+            return
+        }
+        // Dirty-gated leading-edge timer: if a 5s countdown is already running, let it finish
+        // rather than resetting forever during continuous editing. Once saved & idle, no timer exists.
+        guard autosaveTask == nil else { return }
+
         autosaveTask = Task { [weak self] in
             do {
-                try await Task.sleep(nanoseconds: self?.autosaveDelayNanoseconds ?? 400_000_000)
+                try await Task.sleep(nanoseconds: delayNs)
             } catch {
                 return
             }
-            await self?.performSaveNow()
+            guard let self, !Task.isCancelled else { return }
+            self.autosaveTask = nil
+            guard self.hasUnsavedChanges else { return }
+            await self.performSaveNow(force: false)
         }
     }
 
+    /// Flushes any pending unsaved changes immediately (no-op with zero I/O when idle/clean).
     public func flushPendingAutosave() async {
         autosaveTask?.cancel()
         autosaveTask = nil
-        if sceneStore.isDirty {
-            await performSaveNow()
+        if let activeSave = inFlightSaveTask {
+            await activeSave.value
         }
+        guard hasUnsavedChanges else { return }
+        await performSaveNow(force: false)
     }
 
-    public func performSaveNow() async {
+    /// Saves the active scene immediately (e.g. `⌘S`). When `force` is `false`, skips I/O if idle.
+    public func performSaveNow(force: Bool = true) async {
         guard let project = selectedProjectSlug,
               let scene = selectedSceneSlug else {
             return
         }
-
-        isSaving = true
-        defer { isSaving = false }
-
-        let snapshot = sceneStore.exportDocumentWithCurrentCamera()
-        let mmd = mermaidCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : mermaidCode
-        let puml = plantUMLCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : plantUMLCode
-
-        do {
-            _ = try await client.saveScene(
-                project: project,
-                scene: scene,
-                document: snapshot,
-                mermaid: mmd,
-                plantuml: puml
-            )
-            sceneStore.markSaved()
-            lastSavedAt = Date()
-        } catch {
-            errorMessage = "Save failed: \(error.localizedDescription)"
+        guard force || hasUnsavedChanges else { return }
+        if let activeSave = inFlightSaveTask {
+            await activeSave.value
+            guard force || hasUnsavedChanges else { return }
         }
+
+        autosaveTask?.cancel()
+        autosaveTask = nil
+
+        let task = Task { @MainActor in
+            isSaving = true
+
+            let targetRevision = editRevision
+            let snapshot = sceneStore.exportDocumentWithCurrentCamera()
+            let mmd = mermaidCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : mermaidCode
+            let puml = plantUMLCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : plantUMLCode
+
+            var saveSucceeded = false
+            do {
+                _ = try await client.saveScene(
+                    project: project,
+                    scene: scene,
+                    document: snapshot,
+                    mermaid: mmd,
+                    plantuml: puml
+                )
+                savedEditRevision = max(savedEditRevision, targetRevision)
+                lastSavedAt = Date()
+                saveSucceeded = true
+            } catch {
+                errorMessage = "Save failed: \(error.localizedDescription)"
+            }
+
+            isSaving = false
+            inFlightSaveTask = nil
+
+            if saveSucceeded {
+                if editRevision == savedEditRevision {
+                    sceneStore.markSaved()
+                } else {
+                    // User made another edit while `saveScene` was awaiting: stay dirty and schedule
+                    // one trailing autosave so the mid-save edit is never lost.
+                    scheduleAutosaveIfNeeded()
+                }
+            }
+        }
+        inFlightSaveTask = task
+        await task.value
     }
 
     // MARK: Live SSE Subscription & Remote Updates
@@ -692,6 +821,7 @@ public final class WorkspaceViewModel: ObservableObject {
                         isSuppressingAutosave = true
                         sceneStore.loadDocument(.empty())
                         isSuppressingAutosave = false
+                        resetDirtyTrackingForCleanLoad()
                     }
                     showLiveSyncedBadge("Live synced")
                     return
@@ -717,10 +847,11 @@ public final class WorkspaceViewModel: ObservableObject {
         if event.kind == "scene_updated" || event.kind == "scene_created" {
             do {
                 let remoteDoc = try await client.getScene(project: activeProject, scene: activeScene)
-                autosaveTask?.cancel()
+                resetDirtyTrackingForCleanLoad()
                 isSuppressingAutosave = true
                 sceneStore.applyRemoteDocument(remoteDoc, preserveViewport: true)
                 isSuppressingAutosave = false
+                resetDirtyTrackingForCleanLoad()
                 await loadCompanionCode(project: activeProject, scene: activeScene)
                 showLiveSyncedBadge("Live synced")
             } catch {
@@ -1108,6 +1239,162 @@ public final class WorkspaceViewModel: ObservableObject {
 
     public func cancelInlineTextEdit() {
         inlineTextSession = nil
+    }
+
+    // MARK: Clipboard (Copy / Cut / Paste — Shapes, Bound Labels, Arrows & Plain Text)
+
+    #if canImport(AppKit)
+    private static let excalidrawPasteboardType = NSPasteboard.PasteboardType("dev.excalidraw.studio.clipboard")
+    #endif
+
+    private var currentSceneKey: String {
+        "\(selectedProjectSlug ?? "")/\(selectedSceneSlug ?? "")"
+    }
+
+    public var canPasteFromClipboard: Bool {
+        #if canImport(AppKit)
+        let pb = NSPasteboard.general
+        if pb.data(forType: Self.excalidrawPasteboardType) != nil {
+            return true
+        }
+        if let str = pb.string(forType: .string), !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return false
+        #elseif canImport(UIKit)
+        return UIPasteboard.general.hasStrings
+        #else
+        return false
+        #endif
+    }
+
+    /// Copies the selected shapes/text (including bound labels, connecting arrows, and image files)
+    /// to the system clipboard in web-Excalidraw-compatible `excalidraw/clipboard` JSON format.
+    @discardableResult
+    public func copySelectedElements() -> Bool {
+        guard let data = sceneStore.encodeSelectedElementsToClipboardJSON(),
+              let jsonString = String(data: data, encoding: .utf8) else {
+            return false
+        }
+        writeClipboardData(data, stringRepresentation: jsonString)
+        lastClipboardSignature = jsonString
+        lastCopiedSceneKey = currentSceneKey
+        consecutivePasteCount = 0
+        return true
+    }
+
+    /// Cuts the selected shapes/text to the system clipboard in a single undoable step.
+    @discardableResult
+    public func cutSelectedElements() -> Bool {
+        guard let data = sceneStore.cutSelectedElementsToClipboardJSON(),
+              let jsonString = String(data: data, encoding: .utf8) else {
+            return false
+        }
+        writeClipboardData(data, stringRepresentation: jsonString)
+        lastClipboardSignature = jsonString
+        lastCopiedSceneKey = currentSceneKey
+        consecutivePasteCount = 0
+        scheduleDebouncedAutosave()
+        return true
+    }
+
+    /// Pastes Excalidraw elements (from Excalidraw Studio or web Excalidraw) or plain text
+    /// from the system clipboard onto the active canvas.
+    @discardableResult
+    public func pasteFromClipboard(at targetScenePoint: CGPoint? = nil) -> Bool {
+        let (rawData, rawString) = readClipboardPayload()
+
+        // 1. Try decoding Excalidraw clipboard JSON (from dedicated type or UTF-8 string).
+        let jsonData = rawData ?? rawString?.data(using: .utf8)
+        if let jsonData, let payload = SceneStore.decodeClipboardPayload(from: jsonData) {
+            let signature = rawString ?? String(data: jsonData, encoding: .utf8) ?? ""
+            let sameClipboard = (signature == lastClipboardSignature)
+            let sameScene = (lastCopiedSceneKey == currentSceneKey)
+            if sameClipboard {
+                consecutivePasteCount += 1
+            } else {
+                lastClipboardSignature = signature
+                lastCopiedSceneKey = nil
+                consecutivePasteCount = 1
+            }
+
+            let pastedCenter: CGPoint?
+            let offset: CGVector
+            if let explicitPoint = targetScenePoint {
+                pastedCenter = explicitPoint
+                offset = .zero
+            } else if sameClipboard && sameScene {
+                // Cascade diagonal offset (+24, +24 per consecutive paste in the same scene).
+                let step = CGFloat(consecutivePasteCount) * 24.0
+                pastedCenter = nil
+                offset = CGVector(dx: step, dy: step)
+            } else {
+                // Pasting into a different scene or from web Excalidraw -> center in current viewport.
+                pastedCenter = viewportCenterScenePoint()
+                offset = .zero
+            }
+
+            let pasted = sceneStore.pasteClipboardPayload(payload, at: pastedCenter, offset: offset)
+            if !pasted.isEmpty {
+                sceneStore.activeTool = .select
+                scheduleDebouncedAutosave()
+                return true
+            }
+            return false
+        }
+
+        // 2. Fallback: paste plain text as a new standalone Excalidraw text element.
+        if let text = rawString, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            let measured = Self.measureTextAccurate(
+                normalized,
+                fontFamily: 5,
+                fontSize: sceneStore.activeFontSize,
+                textAlign: .left,
+                maxWidth: nil
+            )
+            let anchor = targetScenePoint ?? viewportCenterScenePoint()
+            if sceneStore.pastePlainText(normalized, at: anchor, measuredSize: measured) != nil {
+                sceneStore.activeTool = .select
+                scheduleDebouncedAutosave()
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private func viewportCenterScenePoint() -> CGPoint {
+        let w = viewportSize.width > 0 ? viewportSize.width : 1024
+        let h = viewportSize.height > 0 ? viewportSize.height : 768
+        return sceneStore.camera.screenToScene(CGPoint(x: w * 0.5, y: h * 0.5))
+    }
+
+    private func writeClipboardData(_ data: Data, stringRepresentation: String) {
+        #if canImport(AppKit)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.declareTypes([Self.excalidrawPasteboardType, .string], owner: nil)
+        pb.setData(data, forType: Self.excalidrawPasteboardType)
+        pb.setString(stringRepresentation, forType: .string)
+        #elseif canImport(UIKit)
+        UIPasteboard.general.string = stringRepresentation
+        #endif
+    }
+
+    private func readClipboardPayload() -> (Data?, String?) {
+        #if canImport(AppKit)
+        let pb = NSPasteboard.general
+        let customData = pb.data(forType: Self.excalidrawPasteboardType)
+        let stringValue = pb.string(forType: .string)
+        return (customData, stringValue)
+        #elseif canImport(UIKit)
+        let stringValue = UIPasteboard.general.string
+        return (nil, stringValue)
+        #else
+        return (nil, nil)
+        #endif
     }
 
     // MARK: Apple Pencil Double-Tap Eraser Toggle

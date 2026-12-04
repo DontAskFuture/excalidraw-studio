@@ -22,9 +22,14 @@ final class CanvasInteractionController {
     private enum Mode {
         case idle
         case panning(lastViewPoint: CGPoint)
-        case draggingSelection(lastScenePoint: CGPoint)
-        case resizing(elementID: String, handle: SelectionHandleKind, initialBounds: CGRect)
-        case rotating(elementID: String, center: CGPoint, startPointerAngle: Double, initialElementAngle: Double)
+        case draggingSelection(
+            startScenePoint: CGPoint,
+            currentDelta: CGSize,
+            draggedIDs: Set<String>,
+            partialArrowIDs: Set<String>
+        )
+        case resizing(elementID: String, handle: SelectionHandleKind, initialBounds: CGRect, currentBounds: CGRect)
+        case rotating(elementID: String, center: CGPoint, startPointerAngle: Double, initialElementAngle: Double, currentAngle: Double)
         case creatingShape(tool: ToolType, startScenePoint: CGPoint, startBindingID: String?)
         case marquee(startScenePoint: CGPoint)
         case erasing
@@ -35,28 +40,84 @@ final class CanvasInteractionController {
     weak var renderer: MetalCanvasRenderer?
     var onRequestTextEdit: ((CGPoint, ExcalidrawElement?) -> Void)?
     var onPencilDoubleTap: (() -> Void)?
+    var onCopySelection: (() -> Void)?
+    var onCutSelection: (() -> Void)?
+    var onPasteClipboard: ((CGPoint?) -> Void)?
+    var canPasteClipboard: (() -> Bool)?
+
+    private(set) var lastHoverScenePoint: CGPoint?
+    private var lastHoverAtCopy: CGPoint?
 
     private var mode: Mode = .idle
     private var draftElement: ExcalidrawElement?
     private var marqueeRect: CGRect?
     private var hiddenElementIDs: Set<String> = []
+    private var activeDragElementIDs: Set<String> = []
+    private var activeDragOffset: SIMD2<Float> = .zero
+    private var transientOverrides: [String: ExcalidrawElement] = [:]
+
+    /// High-frequency camera updated directly on the Metal renderer during pan/zoom without
+    /// triggering 120Hz SwiftUI view-tree re-evaluations.
+    private(set) var liveCamera: CanvasCamera
+    private var lastSyncedStoreCamera: CanvasCamera
+    private var cameraFlushWorkItem: DispatchWorkItem?
 
     init(sceneStore: SceneStore, renderer: MetalCanvasRenderer?) {
         self.sceneStore = sceneStore
         self.renderer = renderer
+        self.liveCamera = sceneStore.camera
+        self.lastSyncedStoreCamera = sceneStore.camera
     }
 
     func syncRendererState(gridMode: CanvasGridMode, hiddenElementIDs: Set<String> = []) {
         self.hiddenElementIDs = hiddenElementIDs
+        if sceneStore.camera != lastSyncedStoreCamera {
+            cameraFlushWorkItem?.cancel()
+            liveCamera = sceneStore.camera
+            lastSyncedStoreCamera = sceneStore.camera
+        }
         renderer?.gridMode = gridMode
+        renderer?.activeDragElementIDs = activeDragElementIDs
+        renderer?.activeDragOffset = activeDragOffset
+        renderer?.transientOverrides = transientOverrides
         renderer?.updateScene(
             document: sceneStore.document,
-            camera: sceneStore.camera,
+            camera: liveCamera,
             selectedIDs: sceneStore.selectedElementIDs,
             draftElement: draftElement,
             marqueeRect: marqueeRect,
             hiddenElementIDs: hiddenElementIDs
         )
+    }
+
+    func panLive(screenDelta: CGSize) {
+        liveCamera.pan(screenDelta: screenDelta)
+        renderer?.camera = liveCamera
+        scheduleCameraFlush()
+    }
+
+    func zoomLive(screenPoint: CGPoint, factor: Double) {
+        liveCamera.zoomAt(screenPoint: screenPoint, factor: factor)
+        renderer?.camera = liveCamera
+        scheduleCameraFlush()
+    }
+
+    func flushCameraToStoreImmediately() {
+        cameraFlushWorkItem?.cancel()
+        cameraFlushWorkItem = nil
+        if sceneStore.camera != liveCamera {
+            lastSyncedStoreCamera = liveCamera
+            sceneStore.camera = liveCamera
+        }
+    }
+
+    private func scheduleCameraFlush() {
+        cameraFlushWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.flushCameraToStoreImmediately()
+        }
+        cameraFlushWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
     }
 
     // MARK: Pointer / Pencil Lifecycle
@@ -67,7 +128,7 @@ final class CanvasInteractionController {
         timestamp: TimeInterval = 0,
         additiveSelection: Bool = false
     ) {
-        let camera = sceneStore.camera
+        let camera = liveCamera
         let scenePoint = camera.screenToScene(viewPoint)
         let tolerance = max(8.0 / max(camera.zoom, 0.2), 6.0)
 
@@ -81,7 +142,6 @@ final class CanvasInteractionController {
                let selected = sceneStore.selectedElements.first,
                let hitHandle = hitTestHandle(at: scenePoint, for: selected, zoom: Float(camera.zoom)) {
                 let box = ElementGeometry.boundingBox(of: selected)
-                sceneStore.beginInteractiveEdit()
                 if hitHandle == .rotation {
                     let center = CGPoint(x: box.midX, y: box.midY)
                     let startAngle = atan2(Double(scenePoint.y - center.y), Double(scenePoint.x - center.x))
@@ -89,10 +149,16 @@ final class CanvasInteractionController {
                         elementID: selected.id,
                         center: center,
                         startPointerAngle: startAngle,
-                        initialElementAngle: selected.angle
+                        initialElementAngle: selected.angle,
+                        currentAngle: selected.angle
                     )
                 } else {
-                    mode = .resizing(elementID: selected.id, handle: hitHandle, initialBounds: box)
+                    mode = .resizing(
+                        elementID: selected.id,
+                        handle: hitHandle,
+                        initialBounds: box,
+                        currentBounds: box
+                    )
                 }
                 return
             }
@@ -104,10 +170,18 @@ final class CanvasInteractionController {
                 } else if !sceneStore.selectedElementIDs.contains(hit.id) {
                     sceneStore.selectElement(id: hit.id, additive: false)
                 }
-                sceneStore.beginInteractiveEdit()
-                mode = .draggingSelection(lastScenePoint: scenePoint)
+                let (draggedIDs, partialArrowIDs) = collectDragParticipants(for: sceneStore.selectedElementIDs)
+                activeDragElementIDs = draggedIDs
+                activeDragOffset = .zero
+                transientOverrides = [:]
+                mode = .draggingSelection(
+                    startScenePoint: scenePoint,
+                    currentDelta: .zero,
+                    draggedIDs: draggedIDs,
+                    partialArrowIDs: partialArrowIDs
+                )
             } else {
-                if !additiveSelection {
+                if !additiveSelection && !sceneStore.selectedElementIDs.isEmpty {
                     sceneStore.clearSelection()
                 }
                 marqueeRect = CGRect(origin: scenePoint, size: .zero)
@@ -115,7 +189,9 @@ final class CanvasInteractionController {
             }
 
         case .rectangle, .diamond, .ellipse, .arrow, .line:
-            sceneStore.clearSelection()
+            if !sceneStore.selectedElementIDs.isEmpty {
+                sceneStore.clearSelection()
+            }
             let startBindingID: String?
             if sceneStore.activeTool == .arrow {
                 let candidate = sceneStore.hitTest(at: scenePoint, tolerance: tolerance)
@@ -137,6 +213,7 @@ final class CanvasInteractionController {
             )
 
         case .text:
+            flushCameraToStoreImmediately()
             let hit = sceneStore.hitTest(at: scenePoint, tolerance: tolerance)
             onRequestTextEdit?(scenePoint, hit)
             mode = .idle
@@ -169,7 +246,7 @@ final class CanvasInteractionController {
         pressure: Double = 0.5,
         timestamp: TimeInterval = 0
     ) {
-        let camera = sceneStore.camera
+        let camera = liveCamera
         let scenePoint = camera.screenToScene(viewPoint)
         let tolerance = max(8.0 / max(camera.zoom, 0.2), 6.0)
 
@@ -182,30 +259,52 @@ final class CanvasInteractionController {
                 width: viewPoint.x - lastViewPoint.x,
                 height: viewPoint.y - lastViewPoint.y
             )
-            sceneStore.camera.pan(screenDelta: delta)
+            panLive(screenDelta: delta)
             mode = .panning(lastViewPoint: viewPoint)
+            return
 
-        case .draggingSelection(let lastScenePoint):
-            let dx = Double(scenePoint.x - lastScenePoint.x)
-            let dy = Double(scenePoint.y - lastScenePoint.y)
-            sceneStore.moveElements(
-                ids: sceneStore.selectedElementIDs,
-                dx: dx,
-                dy: dy,
-                recordHistory: false
-            )
-            mode = .draggingSelection(lastScenePoint: scenePoint)
-
-        case .resizing(let elementID, let handle, let initialBounds):
-            let resized = computeResizedRect(from: initialBounds, handle: handle, to: scenePoint)
-            sceneStore.resizeElement(id: elementID, newBounds: resized, recordHistory: false)
-
-        case .rotating(let elementID, let center, let startPointerAngle, let initialElementAngle):
-            let currentAngle = atan2(Double(scenePoint.y - center.y), Double(scenePoint.x - center.x))
-            let deltaAngle = currentAngle - startPointerAngle
-            sceneStore.mutateElement(id: elementID, recordHistory: false) { el in
-                el.angle = initialElementAngle + deltaAngle
+        case .draggingSelection(let startScenePoint, _, let draggedIDs, let partialArrowIDs):
+            let dx = scenePoint.x - startScenePoint.x
+            let dy = scenePoint.y - startScenePoint.y
+            let delta = CGSize(width: dx, height: dy)
+            activeDragElementIDs = draggedIDs
+            activeDragOffset = SIMD2<Float>(Float(dx), Float(dy))
+            if !partialArrowIDs.isEmpty {
+                transientOverrides = computePartialArrowOverrides(
+                    partialArrowIDs: partialArrowIDs,
+                    draggedIDs: draggedIDs,
+                    dx: Double(dx),
+                    dy: Double(dy)
+                )
             }
+            mode = .draggingSelection(
+                startScenePoint: startScenePoint,
+                currentDelta: delta,
+                draggedIDs: draggedIDs,
+                partialArrowIDs: partialArrowIDs
+            )
+
+        case .resizing(let elementID, let handle, let initialBounds, _):
+            let resized = computeResizedRect(from: initialBounds, handle: handle, to: scenePoint)
+            transientOverrides = computeResizeOverrides(elementID: elementID, newBounds: resized)
+            mode = .resizing(
+                elementID: elementID,
+                handle: handle,
+                initialBounds: initialBounds,
+                currentBounds: resized
+            )
+
+        case .rotating(let elementID, let center, let startPointerAngle, let initialElementAngle, _):
+            let currentAngle = atan2(Double(scenePoint.y - center.y), Double(scenePoint.x - center.x))
+            let newAngle = initialElementAngle + (currentAngle - startPointerAngle)
+            transientOverrides = computeRotateOverrides(elementID: elementID, newAngle: newAngle)
+            mode = .rotating(
+                elementID: elementID,
+                center: center,
+                startPointerAngle: startPointerAngle,
+                initialElementAngle: initialElementAngle,
+                currentAngle: newAngle
+            )
 
         case .creatingShape(let tool, let startScenePoint, let startBindingID):
             let endBindingID: String?
@@ -235,7 +334,16 @@ final class CanvasInteractionController {
                 height: abs(scenePoint.y - startScenePoint.y)
             )
             marqueeRect = rect
-            sceneStore.selectElements(in: rect)
+            let normalized = rect.standardized
+            var matched: Set<String> = []
+            for el in sceneStore.document.activeElements where el.containerId == nil {
+                if normalized.intersects(ElementGeometry.rotatedBoundingBox(of: el)) {
+                    matched.insert(el.id)
+                }
+            }
+            if matched != sceneStore.selectedElementIDs {
+                sceneStore.selectedElementIDs = matched
+            }
 
         case .erasing:
             eraseElementIfHit(at: scenePoint, tolerance: tolerance * 1.4)
@@ -258,13 +366,43 @@ final class CanvasInteractionController {
     }
 
     func handlePointerUp(viewPoint: CGPoint) {
-        let scenePoint = sceneStore.camera.screenToScene(viewPoint)
+        let scenePoint = liveCamera.screenToScene(viewPoint)
 
         switch mode {
-        case .idle, .panning:
+        case .idle:
             break
 
-        case .draggingSelection, .resizing, .rotating, .erasing:
+        case .panning:
+            flushCameraToStoreImmediately()
+
+        case .draggingSelection(_, let currentDelta, _, _):
+            activeDragElementIDs = []
+            activeDragOffset = .zero
+            transientOverrides = [:]
+            if abs(currentDelta.width) > 1e-6 || abs(currentDelta.height) > 1e-6 {
+                sceneStore.moveElements(
+                    ids: sceneStore.selectedElementIDs,
+                    dx: Double(currentDelta.width),
+                    dy: Double(currentDelta.height),
+                    recordHistory: true
+                )
+            }
+
+        case .resizing(let elementID, _, let initialBounds, let currentBounds):
+            transientOverrides = [:]
+            if currentBounds != initialBounds {
+                sceneStore.resizeElement(id: elementID, newBounds: currentBounds, recordHistory: true)
+            }
+
+        case .rotating(let elementID, _, _, let initialElementAngle, let currentAngle):
+            transientOverrides = [:]
+            if abs(currentAngle - initialElementAngle) > 1e-6 {
+                sceneStore.mutateElement(id: elementID, recordHistory: true) { el in
+                    el.angle = currentAngle
+                }
+            }
+
+        case .erasing:
             sceneStore.endInteractiveEdit()
 
         case .creatingShape(let tool, let startScenePoint, let startBindingID):
@@ -291,7 +429,7 @@ final class CanvasInteractionController {
             marqueeRect = nil
 
         case .drawingFreehand(let points):
-            let epsilon = max(0.6, 1.2 / max(sceneStore.camera.zoom, 0.25))
+            let epsilon = max(0.6, 1.2 / max(liveCamera.zoom, 0.25))
             if let finalStroke = FreehandConverter.toElement(
                 points: points,
                 strokeColor: sceneStore.activeStrokeColor,
@@ -312,11 +450,16 @@ final class CanvasInteractionController {
 
     func handlePointerCancelled() {
         switch mode {
-        case .draggingSelection, .resizing, .rotating, .erasing:
+        case .erasing:
             sceneStore.endInteractiveEdit()
+        case .panning:
+            flushCameraToStoreImmediately()
         default:
             break
         }
+        activeDragElementIDs = []
+        activeDragOffset = .zero
+        transientOverrides = [:]
         draftElement = nil
         marqueeRect = nil
         mode = .idle
@@ -324,18 +467,22 @@ final class CanvasInteractionController {
     }
 
     func handleDoubleTap(viewPoint: CGPoint) {
-        let scenePoint = sceneStore.camera.screenToScene(viewPoint)
-        let tolerance = max(10.0 / max(sceneStore.camera.zoom, 0.2), 6.0)
+        flushCameraToStoreImmediately()
+        let scenePoint = liveCamera.screenToScene(viewPoint)
+        let tolerance = max(10.0 / max(liveCamera.zoom, 0.2), 6.0)
         let hit = sceneStore.hitTest(at: scenePoint, tolerance: tolerance)
         onRequestTextEdit?(scenePoint, hit)
     }
 
     func handleHover(viewPoint: CGPoint?) {
         guard let viewPoint else {
+            lastHoverScenePoint = nil
             renderer?.hoverCursorScenePoint = nil
             return
         }
-        renderer?.hoverCursorScenePoint = sceneStore.camera.screenToScene(viewPoint)
+        let scenePt = liveCamera.screenToScene(viewPoint)
+        lastHoverScenePoint = scenePt
+        renderer?.hoverCursorScenePoint = scenePt
         switch sceneStore.activeTool {
         case .eraser:
             renderer?.hoverCursorRadius = 11.0
@@ -346,17 +493,204 @@ final class CanvasInteractionController {
         }
     }
 
-    // MARK: Private Geometry Helpers
+    func performCopy() {
+        lastHoverAtCopy = lastHoverScenePoint
+        onCopySelection?()
+    }
+
+    func performCut() {
+        lastHoverAtCopy = lastHoverScenePoint
+        onCutSelection?()
+        pushTransientStateToRenderer()
+    }
+
+    func performPaste() {
+        flushCameraToStoreImmediately()
+        // If the cursor moved substantially since copying (e.g. user pointed somewhere else),
+        // paste right under the cursor; otherwise pass nil so consecutive pastes cascade cleanly.
+        let targetPoint: CGPoint?
+        if let hover = lastHoverScenePoint {
+            if let copyPt = lastHoverAtCopy {
+                let moved = hypot(hover.x - copyPt.x, hover.y - copyPt.y)
+                targetPoint = moved > 24.0 ? hover : nil
+            } else {
+                targetPoint = hover
+            }
+        } else {
+            targetPoint = nil
+        }
+        lastHoverAtCopy = lastHoverScenePoint
+        onPasteClipboard?(targetPoint)
+        pushTransientStateToRenderer()
+    }
+
+    // MARK: Private Geometry & Zero-Copy Drag Helpers
 
     private func pushTransientStateToRenderer() {
+        renderer?.activeDragElementIDs = activeDragElementIDs
+        renderer?.activeDragOffset = activeDragOffset
+        renderer?.transientOverrides = transientOverrides
         renderer?.updateScene(
             document: sceneStore.document,
-            camera: sceneStore.camera,
+            camera: liveCamera,
             selectedIDs: sceneStore.selectedElementIDs,
             draftElement: draftElement,
             marqueeRect: marqueeRect,
             hiddenElementIDs: hiddenElementIDs
         )
+    }
+
+    private func collectDragParticipants(for selectedIDs: Set<String>) -> (dragged: Set<String>, partialArrows: Set<String>) {
+        var dragged = selectedIDs
+        let active = sceneStore.document.activeElements
+
+        for el in active {
+            if let cid = el.containerId, selectedIDs.contains(cid) {
+                dragged.insert(el.id)
+            }
+        }
+
+        var translatedArrows: Set<String> = []
+        var partialArrows: Set<String> = []
+        for el in active where el.type == .arrow || el.type == .line {
+            if dragged.contains(el.id) { continue }
+            let sMoved = el.startBinding.map { dragged.contains($0.elementId) } ?? false
+            let eMoved = el.endBinding.map { dragged.contains($0.elementId) } ?? false
+            if sMoved && eMoved {
+                dragged.insert(el.id)
+                translatedArrows.insert(el.id)
+            } else if sMoved || eMoved {
+                partialArrows.insert(el.id)
+            }
+        }
+
+        if !translatedArrows.isEmpty {
+            for el in active {
+                if let cid = el.containerId, translatedArrows.contains(cid) {
+                    dragged.insert(el.id)
+                }
+            }
+        }
+        return (dragged, partialArrows)
+    }
+
+    private func computePartialArrowOverrides(
+        partialArrowIDs: Set<String>,
+        draggedIDs: Set<String>,
+        dx: Double,
+        dy: Double
+    ) -> [String: ExcalidrawElement] {
+        var overrides: [String: ExcalidrawElement] = [:]
+        let active = sceneStore.document.activeElements
+        var byID: [String: ExcalidrawElement] = [:]
+        for el in active {
+            var copy = el
+            if draggedIDs.contains(el.id) {
+                copy.x += dx
+                copy.y += dy
+            }
+            byID[el.id] = copy
+        }
+
+        for arrowID in partialArrowIDs {
+            guard var arrow = byID[arrowID], var pts = arrow.points, pts.count >= 2 else { continue }
+            let oldOrigin = CGPoint(x: arrow.x, y: arrow.y)
+            let startShape = arrow.startBinding.flatMap { byID[$0.elementId] }
+            let endShape = arrow.endBinding.flatMap { byID[$0.elementId] }
+
+            var absStart = CGPoint(x: oldOrigin.x + pts[0][0], y: oldOrigin.y + pts[0][1])
+            var absEnd = CGPoint(x: oldOrigin.x + pts[pts.count - 1][0], y: oldOrigin.y + pts[pts.count - 1][1])
+
+            if let sShape = startShape {
+                let target: CGPoint
+                if let eShape = endShape {
+                    let eBox = ElementGeometry.boundingBox(of: eShape)
+                    target = CGPoint(x: eBox.midX, y: eBox.midY)
+                } else {
+                    target = absEnd
+                }
+                absStart = ElementGeometry.anchorPoint(for: sShape, toward: target, gap: arrow.startBinding?.gap ?? 6.0)
+            }
+            if let eShape = endShape {
+                let target: CGPoint
+                if let sShape = startShape {
+                    let sBox = ElementGeometry.boundingBox(of: sShape)
+                    target = CGPoint(x: sBox.midX, y: sBox.midY)
+                } else {
+                    target = absStart
+                }
+                absEnd = ElementGeometry.anchorPoint(for: eShape, toward: target, gap: arrow.endBinding?.gap ?? 6.0)
+            }
+
+            arrow.x = Double(absStart.x)
+            arrow.y = Double(absStart.y)
+            pts[0] = [0, 0]
+            pts[pts.count - 1] = [Double(absEnd.x - absStart.x), Double(absEnd.y - absStart.y)]
+            arrow.points = pts
+            let xs = pts.map { $0[0] }
+            let ys = pts.map { $0[1] }
+            arrow.width = (xs.max() ?? 0) - (xs.min() ?? 0)
+            arrow.height = (ys.max() ?? 0) - (ys.min() ?? 0)
+            overrides[arrow.id] = arrow
+
+            for el in active where el.containerId == arrow.id {
+                overrides[el.id] = el
+            }
+        }
+        return overrides
+    }
+
+    private func computeResizeOverrides(elementID: String, newBounds: CGRect) -> [String: ExcalidrawElement] {
+        guard var target = sceneStore.document.element(withID: elementID), !target.isDeleted else {
+            return [:]
+        }
+        let normalized = newBounds.standardized
+        let oldBox = ElementGeometry.boundingBox(of: target)
+        if var points = target.points, !points.isEmpty {
+            let oldW = max(Double(oldBox.width), 1.0)
+            let oldH = max(Double(oldBox.height), 1.0)
+            let scaleX = max(Double(normalized.width), 1.0) / oldW
+            let scaleY = max(Double(normalized.height), 1.0) / oldH
+            let originX = Double(oldBox.minX)
+            let originY = Double(oldBox.minY)
+            points = points.map { pair in
+                guard pair.count >= 2 else { return pair }
+                let absX = target.x + pair[0]
+                let absY = target.y + pair[1]
+                return [(absX - originX) * scaleX, (absY - originY) * scaleY]
+            }
+            target.x = Double(normalized.minX)
+            target.y = Double(normalized.minY)
+            target.width = Double(normalized.width)
+            target.height = Double(normalized.height)
+            target.points = points
+        } else {
+            target.x = Double(normalized.minX)
+            target.y = Double(normalized.minY)
+            target.width = max(Double(normalized.width), 4.0)
+            target.height = max(Double(normalized.height), 4.0)
+        }
+
+        var overrides: [String: ExcalidrawElement] = [target.id: target]
+        for el in sceneStore.document.activeElements where el.containerId == target.id {
+            var label = el
+            label.x = Double(normalized.midX) - label.width * 0.5
+            label.y = Double(normalized.midY) - label.height * 0.5
+            overrides[label.id] = label
+        }
+        return overrides
+    }
+
+    private func computeRotateOverrides(elementID: String, newAngle: Double) -> [String: ExcalidrawElement] {
+        guard var target = sceneStore.document.element(withID: elementID), !target.isDeleted else {
+            return [:]
+        }
+        target.angle = newAngle
+        var overrides: [String: ExcalidrawElement] = [target.id: target]
+        for el in sceneStore.document.activeElements where el.containerId == target.id {
+            overrides[el.id] = el
+        }
+        return overrides
     }
 
     private func isBindableShape(_ element: ExcalidrawElement) -> Bool {
@@ -721,8 +1055,7 @@ final class InteractiveMetalUIView: MTKView, UIGestureRecognizerDelegate, UIPenc
             let loc = panTouch.location(in: self)
             let delta = CGSize(width: loc.x - lastFingerPanPoint.x, height: loc.y - lastFingerPanPoint.y)
             lastFingerPanPoint = loc
-            controller.sceneStore.camera.pan(screenDelta: delta)
-            controller.renderer?.camera = controller.sceneStore.camera
+            controller.panLive(screenDelta: delta)
         }
     }
 
@@ -740,6 +1073,7 @@ final class InteractiveMetalUIView: MTKView, UIGestureRecognizerDelegate, UIPenc
 
         if let panTouch = activeFingerPanTouch, touches.contains(panTouch) {
             activeFingerPanTouch = nil
+            controller.flushCameraToStoreImmediately()
         }
     }
 
@@ -766,10 +1100,11 @@ final class InteractiveMetalUIView: MTKView, UIGestureRecognizerDelegate, UIPenc
             let anchor = recognizer.location(in: self)
             let scale = Double(recognizer.scale)
             if scale.isFinite && scale > 0.01 {
-                controller.sceneStore.camera.zoomAt(screenPoint: anchor, factor: scale)
-                controller.renderer?.camera = controller.sceneStore.camera
+                controller.zoomLive(screenPoint: anchor, factor: scale)
             }
             recognizer.scale = 1.0
+        } else if recognizer.state == .ended || recognizer.state == .cancelled {
+            controller.flushCameraToStoreImmediately()
         }
     }
 
@@ -777,9 +1112,10 @@ final class InteractiveMetalUIView: MTKView, UIGestureRecognizerDelegate, UIPenc
         guard let controller = interactionController else { return }
         if recognizer.state == .changed {
             let delta = recognizer.translation(in: self)
-            controller.sceneStore.camera.pan(screenDelta: CGSize(width: delta.x, height: delta.y))
-            controller.renderer?.camera = controller.sceneStore.camera
+            controller.panLive(screenDelta: CGSize(width: delta.x, height: delta.y))
             recognizer.setTranslation(.zero, in: self)
+        } else if recognizer.state == .ended || recognizer.state == .cancelled {
+            controller.flushCameraToStoreImmediately()
         }
     }
 
@@ -819,6 +1155,10 @@ public struct MetalCanvasView: UIViewRepresentable {
     public var onViewportSizeChanged: (CGSize) -> Void
     public var onRequestTextEdit: (CGPoint, ExcalidrawElement?) -> Void
     public var onPencilDoubleTap: () -> Void
+    public var onCopySelection: () -> Void
+    public var onCutSelection: () -> Void
+    public var onPasteClipboard: (CGPoint?) -> Void
+    public var canPasteClipboard: () -> Bool
 
     public init(
         sceneStore: SceneStore,
@@ -827,7 +1167,11 @@ public struct MetalCanvasView: UIViewRepresentable {
         applePencilOnlyDrawing: Bool = true,
         onViewportSizeChanged: @escaping (CGSize) -> Void = { _ in },
         onRequestTextEdit: @escaping (CGPoint, ExcalidrawElement?) -> Void = { _, _ in },
-        onPencilDoubleTap: @escaping () -> Void = {}
+        onPencilDoubleTap: @escaping () -> Void = {},
+        onCopySelection: @escaping () -> Void = {},
+        onCutSelection: @escaping () -> Void = {},
+        onPasteClipboard: @escaping (CGPoint?) -> Void = { _ in },
+        canPasteClipboard: @escaping () -> Bool = { false }
     ) {
         self.sceneStore = sceneStore
         self.gridMode = gridMode
@@ -836,6 +1180,10 @@ public struct MetalCanvasView: UIViewRepresentable {
         self.onViewportSizeChanged = onViewportSizeChanged
         self.onRequestTextEdit = onRequestTextEdit
         self.onPencilDoubleTap = onPencilDoubleTap
+        self.onCopySelection = onCopySelection
+        self.onCutSelection = onCutSelection
+        self.onPasteClipboard = onPasteClipboard
+        self.canPasteClipboard = canPasteClipboard
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -852,6 +1200,10 @@ public struct MetalCanvasView: UIViewRepresentable {
         view.onViewportSizeChanged = onViewportSizeChanged
         context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
         context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
+        context.coordinator.interactionController.onCopySelection = onCopySelection
+        context.coordinator.interactionController.onCutSelection = onCutSelection
+        context.coordinator.interactionController.onPasteClipboard = onPasteClipboard
+        context.coordinator.interactionController.canPasteClipboard = canPasteClipboard
         context.coordinator.interactionController.syncRendererState(
             gridMode: gridMode,
             hiddenElementIDs: hiddenElementIDs
@@ -866,6 +1218,10 @@ public struct MetalCanvasView: UIViewRepresentable {
         }
         context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
         context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
+        context.coordinator.interactionController.onCopySelection = onCopySelection
+        context.coordinator.interactionController.onCutSelection = onCutSelection
+        context.coordinator.interactionController.onPasteClipboard = onPasteClipboard
+        context.coordinator.interactionController.canPasteClipboard = canPasteClipboard
         context.coordinator.interactionController.syncRendererState(
             gridMode: gridMode,
             hiddenElementIDs: hiddenElementIDs
@@ -889,7 +1245,7 @@ public struct MetalCanvasView: UIViewRepresentable {
 
 #elseif canImport(AppKit)
 
-final class InteractiveMetalNSView: MTKView {
+final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
     var interactionController: CanvasInteractionController?
     var onViewportSizeChanged: ((CGSize) -> Void)?
 
@@ -968,6 +1324,42 @@ final class InteractiveMetalNSView: MTKView {
         controller.renderer?.selectedIDs = controller.sceneStore.selectedElementIDs
     }
 
+    @objc func copy(_ sender: Any?) {
+        interactionController?.performCopy()
+    }
+
+    @objc func cut(_ sender: Any?) {
+        interactionController?.performCut()
+    }
+
+    @objc func paste(_ sender: Any?) {
+        interactionController?.performPaste()
+    }
+
+    @objc func delete(_ sender: Any?) {
+        guard let controller = interactionController, !controller.sceneStore.selectedElementIDs.isEmpty else { return }
+        controller.sceneStore.deleteElements(ids: controller.sceneStore.selectedElementIDs)
+        controller.renderer?.updateScene(
+            document: controller.sceneStore.document,
+            camera: controller.liveCamera,
+            selectedIDs: controller.sceneStore.selectedElementIDs
+        )
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        guard let controller = interactionController else { return false }
+        switch menuItem.action {
+        case #selector(copy(_:)), #selector(cut(_:)), #selector(delete(_:)):
+            return !controller.sceneStore.selectedElementIDs.isEmpty
+        case #selector(paste(_:)):
+            return controller.canPasteClipboard?() ?? false
+        case #selector(selectAll(_:)):
+            return !controller.sceneStore.document.activeElements.isEmpty
+        default:
+            return true
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         let loc = flippedPoint(from: event)
@@ -1021,8 +1413,7 @@ final class InteractiveMetalNSView: MTKView {
             height: loc.y - lastMiddleMousePoint.y
         )
         lastMiddleMousePoint = loc
-        controller.sceneStore.camera.pan(screenDelta: delta)
-        controller.renderer?.camera = controller.sceneStore.camera
+        controller.panLive(screenDelta: delta)
     }
 
     override func otherMouseUp(with event: NSEvent) {
@@ -1031,6 +1422,7 @@ final class InteractiveMetalNSView: MTKView {
             return
         }
         isMiddleMousePanning = false
+        interactionController?.flushCameraToStoreImmediately()
         NSCursor.pop()
     }
 
@@ -1050,20 +1442,16 @@ final class InteractiveMetalNSView: MTKView {
 
         if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.option) {
             let factor = exp(Double(deltaY) * 0.01)
-            controller.sceneStore.camera.zoomAt(screenPoint: flippedPoint(from: event), factor: factor)
+            controller.zoomLive(screenPoint: flippedPoint(from: event), factor: factor)
         } else {
-            controller.sceneStore.camera.pan(
-                screenDelta: CGSize(width: deltaX, height: deltaY)
-            )
+            controller.panLive(screenDelta: CGSize(width: deltaX, height: deltaY))
         }
-        controller.renderer?.camera = controller.sceneStore.camera
     }
 
     override func magnify(with event: NSEvent) {
         guard let controller = interactionController else { return }
         let factor = max(0.1, 1.0 + Double(event.magnification))
-        controller.sceneStore.camera.zoomAt(screenPoint: flippedPoint(from: event), factor: factor)
-        controller.renderer?.camera = controller.sceneStore.camera
+        controller.zoomLive(screenPoint: flippedPoint(from: event), factor: factor)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -1104,6 +1492,7 @@ final class InteractiveMetalNSView: MTKView {
             if selected.count == 1, let target = selected.first {
                 switch target.type {
                 case .rectangle, .diamond, .ellipse, .arrow, .line, .text:
+                    controller.flushCameraToStoreImmediately()
                     let box = ElementGeometry.boundingBox(of: target)
                     let center = (target.type == .arrow || target.type == .line)
                         ? Tessellator.polylineMidpoint(of: target)
@@ -1169,6 +1558,10 @@ public struct MetalCanvasView: NSViewRepresentable {
     public var onViewportSizeChanged: (CGSize) -> Void
     public var onRequestTextEdit: (CGPoint, ExcalidrawElement?) -> Void
     public var onPencilDoubleTap: () -> Void
+    public var onCopySelection: () -> Void
+    public var onCutSelection: () -> Void
+    public var onPasteClipboard: (CGPoint?) -> Void
+    public var canPasteClipboard: () -> Bool
 
     public init(
         sceneStore: SceneStore,
@@ -1177,7 +1570,11 @@ public struct MetalCanvasView: NSViewRepresentable {
         applePencilOnlyDrawing: Bool = true,
         onViewportSizeChanged: @escaping (CGSize) -> Void = { _ in },
         onRequestTextEdit: @escaping (CGPoint, ExcalidrawElement?) -> Void = { _, _ in },
-        onPencilDoubleTap: @escaping () -> Void = {}
+        onPencilDoubleTap: @escaping () -> Void = {},
+        onCopySelection: @escaping () -> Void = {},
+        onCutSelection: @escaping () -> Void = {},
+        onPasteClipboard: @escaping (CGPoint?) -> Void = { _ in },
+        canPasteClipboard: @escaping () -> Bool = { false }
     ) {
         self.sceneStore = sceneStore
         self.gridMode = gridMode
@@ -1186,6 +1583,10 @@ public struct MetalCanvasView: NSViewRepresentable {
         self.onViewportSizeChanged = onViewportSizeChanged
         self.onRequestTextEdit = onRequestTextEdit
         self.onPencilDoubleTap = onPencilDoubleTap
+        self.onCopySelection = onCopySelection
+        self.onCutSelection = onCutSelection
+        self.onPasteClipboard = onPasteClipboard
+        self.canPasteClipboard = canPasteClipboard
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -1201,6 +1602,10 @@ public struct MetalCanvasView: NSViewRepresentable {
         view.onViewportSizeChanged = onViewportSizeChanged
         context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
         context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
+        context.coordinator.interactionController.onCopySelection = onCopySelection
+        context.coordinator.interactionController.onCutSelection = onCutSelection
+        context.coordinator.interactionController.onPasteClipboard = onPasteClipboard
+        context.coordinator.interactionController.canPasteClipboard = canPasteClipboard
         context.coordinator.interactionController.syncRendererState(
             gridMode: gridMode,
             hiddenElementIDs: hiddenElementIDs
@@ -1214,6 +1619,10 @@ public struct MetalCanvasView: NSViewRepresentable {
         }
         context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
         context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
+        context.coordinator.interactionController.onCopySelection = onCopySelection
+        context.coordinator.interactionController.onCutSelection = onCutSelection
+        context.coordinator.interactionController.onPasteClipboard = onPasteClipboard
+        context.coordinator.interactionController.canPasteClipboard = canPasteClipboard
         context.coordinator.interactionController.syncRendererState(
             gridMode: gridMode,
             hiddenElementIDs: hiddenElementIDs
