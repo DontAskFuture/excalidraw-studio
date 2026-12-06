@@ -14,6 +14,38 @@ import AppKit
 
 // MARK: - Supporting Types
 
+public enum StudioAppearanceMode: String, CaseIterable, Identifiable, Sendable {
+    case system
+    case light
+    case dark
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .system: return "System"
+        case .light: return "Light"
+        case .dark: return "Dark"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max.fill"
+        case .dark: return "moon.fill"
+        }
+    }
+
+    public var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
 public enum AutosaveInterval: Int, CaseIterable, Identifiable, Sendable {
     case off = 0
     case twoSeconds = 2
@@ -30,6 +62,20 @@ public enum AutosaveInterval: Int, CaseIterable, Identifiable, Sendable {
         case .fiveSeconds: return "Every 5s (Default)"
         case .tenSeconds: return "Every 10s"
         case .thirtySeconds: return "Every 30s"
+        }
+    }
+
+    public var isEnabled: Bool {
+        self != .off
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .off: return "Off"
+        case .twoSeconds: return "2s"
+        case .fiveSeconds: return "5s"
+        case .tenSeconds: return "10s"
+        case .thirtySeconds: return "30s"
         }
     }
 
@@ -174,6 +220,8 @@ public final class WorkspaceViewModel: ObservableObject {
         static let applePencilOnly = "excalidraw.studio.applePencilOnly"
         static let gridMode = "excalidraw.studio.gridMode"
         static let autosaveInterval = "excalidraw.studio.autosaveInterval"
+        static let appearanceMode = "excalidraw.studio.appearanceMode"
+        static let defaultCanvasBackgroundHex = "excalidraw.studio.defaultCanvasBackgroundHex"
     }
 
     public nonisolated static let defaultRemoteURL = "http://127.0.0.1:3001"
@@ -196,6 +244,22 @@ public final class WorkspaceViewModel: ObservableObject {
     @Published public var gridMode: CanvasGridMode {
         didSet { userDefaults.set(Int(gridMode.rawValue), forKey: DefaultsKey.gridMode) }
     }
+    @Published public var appearanceMode: StudioAppearanceMode {
+        didSet {
+            userDefaults.set(appearanceMode.rawValue, forKey: DefaultsKey.appearanceMode)
+            if appearanceMode == .dark {
+                effectiveDarkMode = true
+            } else if appearanceMode == .light {
+                effectiveDarkMode = false
+            }
+        }
+    }
+    /// Default canonical light-mode background hex used when creating new scenes (default `#ffffff`).
+    @Published public var defaultCanvasBackgroundHex: String {
+        didSet { userDefaults.set(defaultCanvasBackgroundHex, forKey: DefaultsKey.defaultCanvasBackgroundHex) }
+    }
+    /// Resolved dark mode flag taking `appearanceMode` + OS system color scheme into account.
+    @Published public var effectiveDarkMode: Bool = false
     @Published public var autosaveInterval: AutosaveInterval {
         didSet {
             userDefaults.set(autosaveInterval.rawValue, forKey: DefaultsKey.autosaveInterval)
@@ -285,11 +349,17 @@ public final class WorkspaceViewModel: ObservableObject {
         let savedGridRaw = userDefaults.object(forKey: DefaultsKey.gridMode) as? Int ?? Int(CanvasGridMode.dots.rawValue)
         let savedIntervalRaw = userDefaults.object(forKey: DefaultsKey.autosaveInterval) as? Int
         let savedInterval = savedIntervalRaw.flatMap(AutosaveInterval.init(rawValue:)) ?? .fiveSeconds
+        let savedAppearanceRaw = userDefaults.string(forKey: DefaultsKey.appearanceMode) ?? StudioAppearanceMode.system.rawValue
+        let savedAppearance = StudioAppearanceMode(rawValue: savedAppearanceRaw) ?? .system
+        let savedDefaultBg = userDefaults.string(forKey: DefaultsKey.defaultCanvasBackgroundHex) ?? "#ffffff"
 
         self.workspaceMode = savedMode
         self.remoteServerURL = savedURL
         self.applePencilOnlyDrawing = savedPencilOnly
         self.gridMode = CanvasGridMode(rawValue: UInt32(savedGridRaw)) ?? .dots
+        self.appearanceMode = savedAppearance
+        self.defaultCanvasBackgroundHex = savedDefaultBg.isEmpty ? "#ffffff" : savedDefaultBg
+        self.effectiveDarkMode = (savedAppearance == .dark)
         self.autosaveInterval = savedInterval
 
         if let initialClient {
@@ -370,6 +440,96 @@ public final class WorkspaceViewModel: ObservableObject {
 
     public var activeSceneTitle: String {
         currentSceneMeta?.name ?? "Untitled Scene"
+    }
+
+    private static let sameDayTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .none
+        formatter.timeStyle = .medium
+        return formatter
+    }()
+
+    private static let otherDayDateTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return formatter
+    }()
+
+    private static let fullDateTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .medium
+        return formatter
+    }()
+
+    /// Whether automatic periodic saving on edits is currently enabled.
+    public var isAutosaveEnabled: Bool {
+        autosaveInterval.isEnabled
+    }
+
+    /// Concise status text indicating whether Auto-Save is active and its interval.
+    public var autosaveStatusBadgeText: String {
+        if autosaveInterval.isEnabled {
+            return "Auto-Save On (\(autosaveInterval.shortLabel))"
+        }
+        return "Auto-Save Off"
+    }
+
+    /// Formats `lastSavedAt` as a static wall-clock timestamp (zero periodic timers / zero idle CPU).
+    /// Displays local time with seconds when saved today (e.g. `9:21:05 PM`), or date + time if earlier.
+    public func formattedLastSavedTimestamp(
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String? {
+        guard let lastSavedAt else { return nil }
+        if calendar.isDate(lastSavedAt, inSameDayAs: referenceDate) {
+            return Self.sameDayTimeFormatter.string(from: lastSavedAt)
+        }
+        return Self.otherDayDateTimeFormatter.string(from: lastSavedAt)
+    }
+
+    /// Full local date and time string (with seconds) for tooltips, menus, and Settings.
+    public var formattedLastSavedFullTimestamp: String? {
+        guard let lastSavedAt else { return nil }
+        return Self.fullDateTimeFormatter.string(from: lastSavedAt)
+    }
+
+    /// Human-readable summary for hover tooltips on the toolbar/status indicators.
+    public var autosaveStatusSummary: String {
+        let saveState: String
+        if isSaving {
+            saveState = "Saving…"
+        } else if hasUnsavedChanges {
+            if let ts = formattedLastSavedFullTimestamp {
+                saveState = "Unsaved changes · Last saved \(ts)"
+            } else {
+                saveState = "Unsaved changes"
+            }
+        } else if let ts = formattedLastSavedFullTimestamp {
+            saveState = "Last saved \(ts)"
+        } else {
+            saveState = "Not saved yet"
+        }
+        return "\(autosaveStatusBadgeText) · \(saveState)"
+    }
+
+    private static func dateFromEpochTimestamp(_ raw: UInt64) -> Date? {
+        guard raw > 0 else { return nil }
+        let seconds: TimeInterval = raw > 1_000_000_000_000
+            ? TimeInterval(raw) / 1000.0
+            : TimeInterval(raw)
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    private func updateCachedSceneUpdatedAt(project: String, scene: String, updatedAt: UInt64) {
+        guard updatedAt > 0,
+              let projectIndex = projects.firstIndex(where: { $0.slug == project }),
+              let sceneIndex = projects[projectIndex].scenes.firstIndex(where: { $0.slug == scene }) else {
+            return
+        }
+        projects[projectIndex].scenes[sceneIndex].updatedAt = updatedAt
+        projects[projectIndex].updatedAt = max(projects[projectIndex].updatedAt, updatedAt)
     }
 
     // MARK: Bootstrap & Workspace Mode Switching
@@ -455,6 +615,15 @@ public final class WorkspaceViewModel: ObservableObject {
                 } else if let firstProject = loadedProjects.first {
                     selectedProjectSlug = firstProject.slug
                     selectedSceneSlug = nil
+                    lastSavedAt = nil
+                    isSuppressingAutosave = true
+                    sceneStore.loadDocument(.empty())
+                    isSuppressingAutosave = false
+                    resetDirtyTrackingForCleanLoad()
+                } else {
+                    selectedProjectSlug = nil
+                    selectedSceneSlug = nil
+                    lastSavedAt = nil
                     isSuppressingAutosave = true
                     sceneStore.loadDocument(.empty())
                     isSuppressingAutosave = false
@@ -492,6 +661,11 @@ public final class WorkspaceViewModel: ObservableObject {
             let doc = try await client.getScene(project: project, scene: scene)
             selectedProjectSlug = project
             selectedSceneSlug = scene
+            if let updatedAt = currentSceneMeta?.updatedAt {
+                lastSavedAt = Self.dateFromEpochTimestamp(updatedAt)
+            } else {
+                lastSavedAt = nil
+            }
 
             isSuppressingAutosave = true
             sceneStore.loadDocument(doc, resetHistory: true, preserveViewport: false)
@@ -509,6 +683,39 @@ public final class WorkspaceViewModel: ObservableObject {
         }
     }
 
+    /// Resolves `effectiveDarkMode` from `appearanceMode` and the host SwiftUI `ColorScheme`.
+    public func syncEffectiveDarkMode(systemColorScheme: ColorScheme) {
+        let resolved: Bool
+        switch appearanceMode {
+        case .system: resolved = (systemColorScheme == .dark)
+        case .light: resolved = false
+        case .dark: resolved = true
+        }
+        if effectiveDarkMode != resolved {
+            effectiveDarkMode = resolved
+        }
+    }
+
+    /// Toggles directly between Light and Dark mode (used by the toolbar moon/sun button and menu command).
+    public func toggleDarkMode() {
+        appearanceMode = effectiveDarkMode ? .light : .dark
+    }
+
+    /// Updates the current scene's background color and optionally persists it as the default for new scenes.
+    public func setCanvasBackground(_ hex: String, setAsDefault: Bool = false) {
+        sceneStore.setViewBackgroundColor(hex)
+        if setAsDefault {
+            defaultCanvasBackgroundHex = hex
+        }
+        scheduleDebouncedAutosave()
+    }
+
+    private func makeNewSceneDocument() -> ExcalidrawDocument {
+        var doc = ExcalidrawDocument.empty()
+        doc.appState.viewBackgroundColor = defaultCanvasBackgroundHex
+        return doc
+    }
+
     public func createProject(name: String) async {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -516,7 +723,11 @@ public final class WorkspaceViewModel: ObservableObject {
 
         do {
             let created = try await client.createProject(name: trimmed)
-            let sceneMeta = try await client.createScene(project: created.slug, name: "Main Scene")
+            let sceneMeta = try await client.createScene(
+                project: created.slug,
+                name: "Main Scene",
+                document: makeNewSceneDocument()
+            )
             await refreshProjectsList()
             await openScene(project: created.slug, scene: sceneMeta.slug)
         } catch {
@@ -547,6 +758,7 @@ public final class WorkspaceViewModel: ObservableObject {
             if selectedProjectSlug == slug {
                 selectedProjectSlug = nil
                 selectedSceneSlug = nil
+                lastSavedAt = nil
             }
             await reloadWorkspace(selectInitialScene: selectedSceneSlug == nil)
         } catch {
@@ -563,7 +775,7 @@ public final class WorkspaceViewModel: ObservableObject {
             let created = try await client.createScene(
                 project: projectSlug,
                 name: trimmed,
-                document: .empty()
+                document: makeNewSceneDocument()
             )
             await refreshProjectsList()
             await openScene(project: projectSlug, scene: created.slug)
@@ -626,6 +838,7 @@ public final class WorkspaceViewModel: ObservableObject {
             let wasSelected = (selectedProjectSlug == project && selectedSceneSlug == scene)
             if wasSelected {
                 selectedSceneSlug = nil
+                lastSavedAt = nil
             }
             await reloadWorkspace(selectInitialScene: wasSelected)
         } catch {
@@ -647,13 +860,21 @@ public final class WorkspaceViewModel: ObservableObject {
     }
 
     private func resetDirtyTrackingForCleanLoad() {
+        let wasDirty = (editRevision != savedEditRevision)
         autosaveTask?.cancel()
         autosaveTask = nil
         savedEditRevision = editRevision
+        if wasDirty {
+            objectWillChange.send()
+        }
     }
 
     private func recordLocalEditAndScheduleAutosave() {
+        let wasClean = (editRevision == savedEditRevision)
         editRevision &+= 1
+        if wasClean {
+            objectWillChange.send()
+        }
         scheduleAutosaveIfNeeded()
     }
 
@@ -732,15 +953,20 @@ public final class WorkspaceViewModel: ObservableObject {
 
             var saveSucceeded = false
             do {
-                _ = try await client.saveScene(
+                let result = try await client.saveScene(
                     project: project,
                     scene: scene,
                     document: snapshot,
                     mermaid: mmd,
                     plantuml: puml
                 )
+                let savedAt = Date()
                 savedEditRevision = max(savedEditRevision, targetRevision)
-                lastSavedAt = Date()
+                lastSavedAt = savedAt
+                let updatedEpoch: UInt64 = result.updatedAt > 0
+                    ? result.updatedAt
+                    : UInt64(max(0, savedAt.timeIntervalSince1970))
+                updateCachedSceneUpdatedAt(project: project, scene: scene, updatedAt: updatedEpoch)
                 saveSucceeded = true
             } catch {
                 errorMessage = "Save failed: \(error.localizedDescription)"
@@ -818,6 +1044,7 @@ public final class WorkspaceViewModel: ObservableObject {
                     } else {
                         selectedProjectSlug = projects.first?.slug
                         selectedSceneSlug = nil
+                        lastSavedAt = nil
                         isSuppressingAutosave = true
                         sceneStore.loadDocument(.empty())
                         isSuppressingAutosave = false
@@ -852,6 +1079,12 @@ public final class WorkspaceViewModel: ObservableObject {
                 sceneStore.applyRemoteDocument(remoteDoc, preserveViewport: true)
                 isSuppressingAutosave = false
                 resetDirtyTrackingForCleanLoad()
+                let remoteSavedAt = Self.dateFromEpochTimestamp(event.updatedAt) ?? Date()
+                lastSavedAt = remoteSavedAt
+                let remoteEpoch = event.updatedAt > 0
+                    ? event.updatedAt
+                    : UInt64(max(0, remoteSavedAt.timeIntervalSince1970))
+                updateCachedSceneUpdatedAt(project: activeProject, scene: activeScene, updatedAt: remoteEpoch)
                 await loadCompanionCode(project: activeProject, scene: activeScene)
                 showLiveSyncedBadge("Live synced")
             } catch {
@@ -1444,13 +1677,22 @@ public final class WorkspaceViewModel: ObservableObject {
             return ExportedFilePayload(filename: filename, data: data, mimeType: format.mimeType)
 
         case .png:
-            guard let pngData = CanvasSnapshotRenderer.renderPNG(document: snapshot, scale: 2.0, padding: 32.0) else {
+            guard let pngData = CanvasSnapshotRenderer.renderPNG(
+                document: snapshot,
+                scale: 2.0,
+                padding: 32.0,
+                darkMode: effectiveDarkMode
+            ) else {
                 throw WorkspaceViewModelError.snapshotRenderFailed
             }
             return ExportedFilePayload(filename: filename, data: pngData, mimeType: format.mimeType)
 
         case .svg:
-            let svg = CanvasSnapshotRenderer.renderSVG(document: snapshot, padding: 32.0)
+            let svg = CanvasSnapshotRenderer.renderSVG(
+                document: snapshot,
+                padding: 32.0,
+                darkMode: effectiveDarkMode
+            )
             return ExportedFilePayload(filename: filename, data: Data(svg.utf8), mimeType: format.mimeType)
 
         case .mermaid:

@@ -18,7 +18,8 @@ public enum CanvasSnapshotRenderer {
         document: ExcalidrawDocument,
         scale: CGFloat = 2.0,
         padding: CGFloat = 32.0,
-        maxDimension: CGFloat = 4096.0
+        maxDimension: CGFloat = 4096.0,
+        darkMode: Bool = false
     ) -> CGImage? {
         let active = document.activeElements
         let contentBounds = ElementGeometry.sceneBounds(of: active)
@@ -62,8 +63,9 @@ public enum CanvasSnapshotRenderer {
         ctx.translateBy(x: -viewRect.minX, y: -viewRect.minY)
 
         // 1. Background fill.
-        let bgRGBA = ColorParser.parseRGBA(document.appState.viewBackgroundColor)
+        let rawBgRGBA = ColorParser.parseRGBA(document.appState.viewBackgroundColor)
             ?? SIMD4<Float>(1, 1, 1, 1)
+        let bgRGBA = darkMode ? ColorParser.applyDarkMode(rawBgRGBA) : rawBgRGBA
         ctx.setFillColor(ColorParser.cgColor(from: bgRGBA))
         ctx.fill(viewRect)
 
@@ -78,7 +80,7 @@ public enum CanvasSnapshotRenderer {
         for element in active {
             switch element.type {
             case .text:
-                drawTextElement(element, elementsByID: elementsByID, backgroundRGBA: bgRGBA, in: ctx)
+                drawTextElement(element, elementsByID: elementsByID, backgroundRGBA: bgRGBA, darkMode: darkMode, in: ctx)
 
             case .image:
                 drawImageElement(element, files: document.files, in: ctx)
@@ -86,13 +88,13 @@ public enum CanvasSnapshotRenderer {
             default:
                 let primitives = RoughGenerator.generate(for: element)
                 for primitive in primitives {
-                    drawSketchPrimitive(primitive, in: ctx)
+                    drawSketchPrimitive(primitive, darkMode: darkMode, in: ctx)
                 }
 
                 if element.type == .frame,
                    let name = element.name,
                    !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    drawFrameTitle(name, frameElement: element, in: ctx)
+                    drawFrameTitle(name, frameElement: element, darkMode: darkMode, in: ctx)
                 }
             }
         }
@@ -105,9 +107,10 @@ public enum CanvasSnapshotRenderer {
     public static func renderPNG(
         document: ExcalidrawDocument,
         scale: CGFloat = 2.0,
-        padding: CGFloat = 32.0
+        padding: CGFloat = 32.0,
+        darkMode: Bool = false
     ) -> Data? {
-        guard let cgImage = renderCGImage(document: document, scale: scale, padding: padding) else {
+        guard let cgImage = renderCGImage(document: document, scale: scale, padding: padding, darkMode: darkMode) else {
             return nil
         }
         let mutableData = NSMutableData()
@@ -132,7 +135,8 @@ public enum CanvasSnapshotRenderer {
     /// sketchy paths, fills, arrowheads, variable-width freedraw ink, embedded images, and text labels.
     public static func renderSVG(
         document: ExcalidrawDocument,
-        padding: CGFloat = 32.0
+        padding: CGFloat = 32.0,
+        darkMode: Bool = false
     ) -> String {
         let active = document.activeElements
         let contentBounds = ElementGeometry.sceneBounds(of: active)
@@ -144,9 +148,10 @@ public enum CanvasSnapshotRenderer {
         let vw = max(Double(contentBounds.width + safePad * 2.0), 64.0)
         let vh = max(Double(contentBounds.height + safePad * 2.0), 64.0)
 
-        let bgColor = document.appState.viewBackgroundColor.isEmpty
+        let rawBgColor = document.appState.viewBackgroundColor.isEmpty
             ? "#ffffff"
             : document.appState.viewBackgroundColor
+        let bgColor = darkMode ? ColorParser.darkModeHex(rawBgColor) : rawBgColor
 
         var elementsByID: [String: ExcalidrawElement] = [:]
         elementsByID.reserveCapacity(active.count)
@@ -165,7 +170,7 @@ public enum CanvasSnapshotRenderer {
         for element in active {
             switch element.type {
             case .text:
-                appendSVGText(element, elementsByID: elementsByID, backgroundColor: bgColor, into: &svg)
+                appendSVGText(element, elementsByID: elementsByID, backgroundColor: bgColor, darkMode: darkMode, into: &svg)
 
             case .image:
                 appendSVGImage(element, files: document.files, into: &svg)
@@ -175,7 +180,7 @@ public enum CanvasSnapshotRenderer {
                 if !primitives.isEmpty {
                     svg += "  <g data-element-id=\"\(escapeXML(element.id))\">\n"
                     for primitive in primitives {
-                        appendSVGPrimitive(primitive, into: &svg)
+                        appendSVGPrimitive(primitive, darkMode: darkMode, into: &svg)
                     }
                     svg += "  </g>\n"
                 }
@@ -185,8 +190,9 @@ public enum CanvasSnapshotRenderer {
                    !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     let box = ElementGeometry.boundingBox(of: element)
                     let op = clampOpacity(element.opacity)
+                    let titleColor = darkMode ? ColorParser.darkModeHex(element.strokeColor) : element.strokeColor
                     svg += "  <text x=\"\(fmt(Double(box.minX) + 6.0))\" y=\"\(fmt(Double(box.minY) - 6.0))\" "
-                    svg += "fill=\"\(escapeXML(element.strokeColor))\" "
+                    svg += "fill=\"\(escapeXML(titleColor))\" "
                     svg += "font-family=\"\(ExcalidrawTypography.svgFontFamily(family: 2))\" "
                     svg += "font-size=\"13\" font-weight=\"600\" opacity=\"\(fmt(op))\">\(escapeXML(name))</text>\n"
                 }
@@ -199,10 +205,19 @@ public enum CanvasSnapshotRenderer {
 
     // MARK: - CoreGraphics Drawing Primitives
 
-    private static func drawSketchPrimitive(_ primitive: SketchPrimitive, in ctx: CGContext) {
+    private static func resolvedCGColor(_ raw: String?, opacityPercent: Double, darkMode: Bool) -> CGColor? {
+        guard let base = ColorParser.parseRGBA(raw) else { return nil }
+        let adjusted = darkMode ? ColorParser.applyDarkMode(base) : base
+        let opacityScale = Float(min(max(opacityPercent / 100.0, 0.0), 1.0))
+        let scaled = SIMD4<Float>(adjusted.x, adjusted.y, adjusted.z, adjusted.w * opacityScale)
+        if scaled.w <= 0.0001 { return nil }
+        return ColorParser.cgColor(from: scaled)
+    }
+
+    private static func drawSketchPrimitive(_ primitive: SketchPrimitive, darkMode: Bool, in ctx: CGContext) {
         switch primitive {
         case let .fillPolygon(points, color, opacity):
-            guard points.count >= 3, let cgColor = ColorParser.cgColor(color, opacityPercent: opacity) else {
+            guard points.count >= 3, let cgColor = resolvedCGColor(color, opacityPercent: opacity, darkMode: darkMode) else {
                 return
             }
             ctx.saveGState()
@@ -217,7 +232,7 @@ public enum CanvasSnapshotRenderer {
             ctx.restoreGState()
 
         case let .strokePolyline(points, closed, color, strokeWidth, strokeStyle, opacity):
-            guard !points.isEmpty, let cgColor = ColorParser.cgColor(color, opacityPercent: opacity) else {
+            guard !points.isEmpty, let cgColor = resolvedCGColor(color, opacityPercent: opacity, darkMode: darkMode) else {
                 return
             }
             ctx.saveGState()
@@ -257,7 +272,7 @@ public enum CanvasSnapshotRenderer {
             ctx.restoreGState()
 
         case let .variableWidthStroke(samples, color, opacity):
-            guard !samples.isEmpty, let cgColor = ColorParser.cgColor(color, opacityPercent: opacity) else {
+            guard !samples.isEmpty, let cgColor = resolvedCGColor(color, opacityPercent: opacity, darkMode: darkMode) else {
                 return
             }
             let outline = variableWidthOutline(samples: samples)
@@ -289,12 +304,14 @@ public enum CanvasSnapshotRenderer {
         _ element: ExcalidrawElement,
         elementsByID: [String: ExcalidrawElement],
         backgroundRGBA: SIMD4<Float>,
+        darkMode: Bool,
         in ctx: CGContext
     ) {
         guard let layout = Tessellator.resolveTextLayout(for: element, elementsByID: elementsByID) else {
             return
         }
-        let rgba = ColorParser.parseRGBA(layout.colorHex, opacityPercent: layout.opacity)
+        let rawRGBA = ColorParser.parseRGBA(layout.colorHex, opacityPercent: layout.opacity)
+        let rgba = darkMode ? ColorParser.applyDarkMode(rawRGBA) : rawRGBA
         guard rgba.w > 0.0001 else { return }
 
         ctx.saveGState()
@@ -326,9 +343,10 @@ public enum CanvasSnapshotRenderer {
         ctx.restoreGState()
     }
 
-    private static func drawFrameTitle(_ name: String, frameElement: ExcalidrawElement, in ctx: CGContext) {
+    private static func drawFrameTitle(_ name: String, frameElement: ExcalidrawElement, darkMode: Bool, in ctx: CGContext) {
         let box = ElementGeometry.boundingBox(of: frameElement)
-        let rgba = ColorParser.parseRGBA(frameElement.strokeColor, opacityPercent: frameElement.opacity)
+        let rawRGBA = ColorParser.parseRGBA(frameElement.strokeColor, opacityPercent: frameElement.opacity)
+        let rgba = darkMode ? ColorParser.applyDarkMode(rawRGBA) : rawRGBA
         let attr = ExcalidrawTypography.attributedString(
             text: name,
             fontFamily: 2,
@@ -372,21 +390,23 @@ public enum CanvasSnapshotRenderer {
 
     // MARK: - SVG Helpers
 
-    private static func appendSVGPrimitive(_ primitive: SketchPrimitive, into svg: inout String) {
+    private static func appendSVGPrimitive(_ primitive: SketchPrimitive, darkMode: Bool, into svg: inout String) {
         switch primitive {
         case let .fillPolygon(points, color, opacity):
             guard points.count >= 3, !ColorParser.isTransparent(color) else { return }
             let d = svgPathData(points: points, closed: true)
             let op = clampOpacity(opacity)
-            svg += "    <path d=\"\(d)\" fill=\"\(escapeXML(color))\" stroke=\"none\" opacity=\"\(fmt(op))\" />\n"
+            let outColor = darkMode ? ColorParser.darkModeHex(color) : color
+            svg += "    <path d=\"\(d)\" fill=\"\(escapeXML(outColor))\" stroke=\"none\" opacity=\"\(fmt(op))\" />\n"
 
         case let .strokePolyline(points, closed, color, strokeWidth, strokeStyle, opacity):
             guard !points.isEmpty, !ColorParser.isTransparent(color) else { return }
             let op = clampOpacity(opacity)
             let sw = max(strokeWidth, 0.5)
+            let outColor = darkMode ? ColorParser.darkModeHex(color) : color
             if points.count == 1 {
                 svg += "    <circle cx=\"\(fmt(points[0].x))\" cy=\"\(fmt(points[0].y))\" r=\"\(fmt(sw * 0.5))\" "
-                svg += "fill=\"\(escapeXML(color))\" opacity=\"\(fmt(op))\" />\n"
+                svg += "fill=\"\(escapeXML(outColor))\" opacity=\"\(fmt(op))\" />\n"
                 return
             }
             let d = svgPathData(points: points, closed: closed)
@@ -399,23 +419,24 @@ public enum CanvasSnapshotRenderer {
             default:
                 dashAttr = ""
             }
-            svg += "    <path d=\"\(d)\" fill=\"none\" stroke=\"\(escapeXML(color))\" stroke-width=\"\(fmt(sw))\" "
+            svg += "    <path d=\"\(d)\" fill=\"none\" stroke=\"\(escapeXML(outColor))\" stroke-width=\"\(fmt(sw))\" "
             svg += "stroke-linecap=\"round\" stroke-linejoin=\"round\"\(dashAttr) opacity=\"\(fmt(op))\" />\n"
 
         case let .variableWidthStroke(samples, color, opacity):
             guard !samples.isEmpty, !ColorParser.isTransparent(color) else { return }
             let op = clampOpacity(opacity)
+            let outColor = darkMode ? ColorParser.darkModeHex(color) : color
             let outline = variableWidthOutline(samples: samples)
             guard outline.count >= 3 else {
                 if let first = samples.first {
                     svg += "    <circle cx=\"\(fmt(first.point.x))\" cy=\"\(fmt(first.point.y))\" r=\"\(fmt(max(first.width * 0.5, 0.5)))\" "
-                    svg += "fill=\"\(escapeXML(color))\" opacity=\"\(fmt(op))\" />\n"
+                    svg += "fill=\"\(escapeXML(outColor))\" opacity=\"\(fmt(op))\" />\n"
                 }
                 return
             }
             let pts = outline.map { SketchPoint(x: Double($0.x), y: Double($0.y)) }
             let d = svgPathData(points: pts, closed: true)
-            svg += "    <path d=\"\(d)\" fill=\"\(escapeXML(color))\" stroke=\"none\" opacity=\"\(fmt(op))\" />\n"
+            svg += "    <path d=\"\(d)\" fill=\"\(escapeXML(outColor))\" stroke=\"none\" opacity=\"\(fmt(op))\" />\n"
         }
     }
 
@@ -423,12 +444,14 @@ public enum CanvasSnapshotRenderer {
         _ element: ExcalidrawElement,
         elementsByID: [String: ExcalidrawElement],
         backgroundColor: String,
+        darkMode: Bool,
         into svg: inout String
     ) {
         guard let layout = Tessellator.resolveTextLayout(for: element, elementsByID: elementsByID) else {
             return
         }
         let op = clampOpacity(layout.opacity)
+        let textColor = darkMode ? ColorParser.darkModeHex(layout.colorHex) : layout.colorHex
         let transformAttr: String
         if abs(layout.angle) > 1e-6 {
             let deg = layout.angle * 180.0 / Double.pi
@@ -464,7 +487,7 @@ public enum CanvasSnapshotRenderer {
         let firstBaselineY = Double(layout.contentRect.midY) - totalH * 0.5 + layout.fontSize * 0.85
 
         svg += "  <text x=\"\(fmt(tx))\" y=\"\(fmt(firstBaselineY))\" "
-        svg += "fill=\"\(escapeXML(layout.colorHex))\" "
+        svg += "fill=\"\(escapeXML(textColor))\" "
         svg += "font-family=\"\(ExcalidrawTypography.svgFontFamily(family: layout.fontFamily))\" "
         svg += "font-size=\"\(fmt(layout.fontSize))\" text-anchor=\"\(anchor)\" "
         svg += "opacity=\"\(fmt(op))\"\(transformAttr)>"

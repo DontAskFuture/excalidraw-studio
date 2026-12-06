@@ -623,6 +623,69 @@ struct ExcalidrawRendererTests {
         #expect(metalTextureContainsNonWhitePixels(tex))
     }
 
+    @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+    @MainActor
+    func darkModeColorTransformMetalGPUAndSnapshots() throws {
+        // 1. Exact web-Excalidraw invert(93%) hue-rotate(180deg) parity & invertibility.
+        #expect(ColorParser.darkModeHex("#ffffff") == "#121212")
+        #expect(ColorParser.darkModeHex("#1e1e1e") == "#d3d3d3")
+
+        for sampleHex in ["#1971c2", "#fff9db", "#e7f5ff", "#ebfbee"] {
+            let original = try #require(ColorParser.parseRGBA(sampleHex))
+            let dark = ColorParser.applyDarkMode(original)
+            let restored = ColorParser.unapplyDarkMode(dark)
+            #expect(abs(restored.x - original.x) < 0.01)
+            #expect(abs(restored.y - original.y) < 0.01)
+            #expect(abs(restored.z - original.z) < 0.01)
+        }
+        // Saturated crimson stays bright coral-red in Dark Mode (never cyan).
+        let darkRed = ColorParser.applyDarkMode(try #require(ColorParser.parseRGBA("#e03131")))
+        #expect(darkRed.x > 0.9 && darkRed.x > darkRed.y + 0.3)
+
+        // Any in-gamut dark canvas background chosen in the ColorPicker while in Dark Mode maps back identically.
+        for darkBgHex in ["#121212", "#161718", "#1e1c13", "#121e27", "#282230"] {
+            let picked = try #require(ColorParser.parseRGBA(darkBgHex))
+            let canonicalLight = ColorParser.unapplyDarkMode(picked)
+            let rerendered = ColorParser.applyDarkMode(canonicalLight)
+            #expect(abs(rerendered.x - picked.x) < 0.01)
+            #expect(abs(rerendered.y - picked.y) < 0.01)
+            #expect(abs(rerendered.z - picked.z) < 0.01)
+        }
+
+        // 2. Metal GPU toggle from Light -> Dark incurs ZERO cache misses and renders #121212 background + bright strokes.
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let renderer = try #require(MetalCanvasRenderer(device: device))
+        renderer.gridMode = .dots
+
+        let doc = makeRichTestDocument()
+        let camera = CanvasCamera(scrollX: 0, scrollY: 0, zoom: 1.0)
+        let viewport = CGSize(width: 600, height: 400)
+
+        renderer.isDarkMode = false
+        let lightTex = try #require(renderer.renderToTexture(document: doc, camera: camera, size: viewport, scale: 1.0))
+        let missesAfterLight = renderer.cacheMissCount
+
+        renderer.isDarkMode = true
+        let darkTex = try #require(renderer.renderToTexture(document: doc, camera: camera, size: viewport, scale: 1.0))
+        // Toggling dark mode is pure GPU shader work -> 0 re-tessellations.
+        #expect(renderer.cacheMissCount == missesAfterLight)
+
+        // Inspect corner background pixel (0, 0) in BGRA8Unorm: light ~255 vs dark ~18 (#121212).
+        var lightCorner = [UInt8](repeating: 0, count: 4)
+        lightTex.getBytes(&lightCorner, bytesPerRow: 4, from: MTLRegionMake2D(2, 2, 1, 1), mipmapLevel: 0)
+        var darkCorner = [UInt8](repeating: 0, count: 4)
+        darkTex.getBytes(&darkCorner, bytesPerRow: 4, from: MTLRegionMake2D(2, 2, 1, 1), mipmapLevel: 0)
+        #expect(lightCorner[0] > 240 && lightCorner[1] > 240 && lightCorner[2] > 240)
+        #expect(darkCorner[0] < 35 && darkCorner[1] < 35 && darkCorner[2] < 35)
+
+        // 3. Dark mode SVG & PNG snapshot export transform colors while leaving source document unchanged.
+        let darkSVG = CanvasSnapshotRenderer.renderSVG(document: doc, padding: 24.0, darkMode: true)
+        #expect(darkSVG.contains("fill=\"#121212\""))
+        #expect(doc.appState.viewBackgroundColor == "#ffffff")
+        let darkPNG = try #require(CanvasSnapshotRenderer.renderPNG(document: doc, scale: 1.0, padding: 24.0, darkMode: true))
+        #expect(darkPNG.count > 256)
+    }
+
     // MARK: - Fixtures & Pixel Inspection Helpers
 
     private func makeRichTestDocument() -> ExcalidrawDocument {

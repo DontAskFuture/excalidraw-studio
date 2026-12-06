@@ -138,6 +138,13 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             if gridSpacing != oldValue { requestRedraw() }
         }
     }
+    /// Enables web-Excalidraw GPU dark mode (`invert(93%) hue-rotate(180deg)`) on canvas vectors,
+    /// text, and background with zero vertex re-tessellation, while keeping embedded images un-inverted.
+    public var isDarkMode: Bool = false {
+        didSet {
+            if isDarkMode != oldValue { requestRedraw() }
+        }
+    }
     public var hoverCursorScenePoint: CGPoint? {
         didSet {
             if hoverCursorScenePoint != oldValue { requestRedraw() }
@@ -553,12 +560,13 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             return
         }
 
-        let bgRGBA = ColorParser.parseRGBA(document.appState.viewBackgroundColor)
+        let rawBgRGBA = ColorParser.parseRGBA(document.appState.viewBackgroundColor)
             ?? SIMD4<Float>(1, 1, 1, 1)
+        let effectiveBgRGBA = isDarkMode ? ColorParser.applyDarkMode(rawBgRGBA) : rawBgRGBA
         passDescriptor.colorAttachments[0].clearColor = MTLClearColor(
-            red: Double(bgRGBA.x),
-            green: Double(bgRGBA.y),
-            blue: Double(bgRGBA.z),
+            red: Double(effectiveBgRGBA.x),
+            green: Double(effectiveBgRGBA.y),
+            blue: Double(effectiveBgRGBA.z),
             alpha: 1.0
         )
         passDescriptor.colorAttachments[0].loadAction = .clear
@@ -572,7 +580,8 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             marqueeRect: marqueeRect,
             viewportSize: viewportSize,
             pixelScale: pixelScale,
-            backgroundRGBA: bgRGBA,
+            rawBackgroundRGBA: rawBgRGBA,
+            effectiveBackgroundRGBA: effectiveBgRGBA,
             passDescriptor: passDescriptor,
             commandBuffer: commandBuffer,
             precomputedIndex: precomputedIndex
@@ -617,15 +626,16 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
 
         ensurePipelines(pixelFormat: .bgra8Unorm, sampleCount: 1)
 
-        let bgRGBA = ColorParser.parseRGBA(document.appState.viewBackgroundColor)
+        let rawBgRGBA = ColorParser.parseRGBA(document.appState.viewBackgroundColor)
             ?? SIMD4<Float>(1, 1, 1, 1)
+        let effectiveBgRGBA = isDarkMode ? ColorParser.applyDarkMode(rawBgRGBA) : rawBgRGBA
 
         let passDesc = MTLRenderPassDescriptor()
         passDesc.colorAttachments[0].texture = texture
         passDesc.colorAttachments[0].clearColor = MTLClearColor(
-            red: Double(bgRGBA.x),
-            green: Double(bgRGBA.y),
-            blue: Double(bgRGBA.z),
+            red: Double(effectiveBgRGBA.x),
+            green: Double(effectiveBgRGBA.y),
+            blue: Double(effectiveBgRGBA.z),
             alpha: 1.0
         )
         passDesc.colorAttachments[0].loadAction = .clear
@@ -639,7 +649,8 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             marqueeRect: marqueeRect,
             viewportSize: size,
             pixelScale: Float(safeScale),
-            backgroundRGBA: bgRGBA,
+            rawBackgroundRGBA: rawBgRGBA,
+            effectiveBackgroundRGBA: effectiveBgRGBA,
             passDescriptor: passDesc,
             commandBuffer: commandBuffer
         )
@@ -659,7 +670,8 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         marqueeRect: CGRect?,
         viewportSize: CGSize,
         pixelScale: Float,
-        backgroundRGBA: SIMD4<Float>,
+        rawBackgroundRGBA: SIMD4<Float>,
+        effectiveBackgroundRGBA: SIMD4<Float>,
         passDescriptor: MTLRenderPassDescriptor,
         commandBuffer: MTLCommandBuffer,
         precomputedIndex: SpatialElementIndex? = nil
@@ -681,10 +693,10 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
         }
 
         let effectiveSpacing = Float(document.appState.gridSize ?? Int(gridSpacing))
-        // Pick subtle contrast grid color depending on dark vs light background luminance.
-        let luminance = 0.2126 * backgroundRGBA.x + 0.7152 * backgroundRGBA.y + 0.0722 * backgroundRGBA.z
+        // Pick subtle contrast grid color depending on effective dark vs light background luminance.
+        let luminance = 0.2126 * effectiveBackgroundRGBA.x + 0.7152 * effectiveBackgroundRGBA.y + 0.0722 * effectiveBackgroundRGBA.z
         let gridColor = luminance < 0.45
-            ? SIMD4<Float>(0.85, 0.87, 0.92, 0.22)
+            ? SIMD4<Float>(0.85, 0.87, 0.92, 0.24)
             : SIMD4<Float>(0.45, 0.48, 0.54, 0.26)
 
         var uniforms = CameraUniforms(
@@ -695,17 +707,29 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             pixelScale: pixelScale,
             gridSpacing: max(effectiveSpacing, 8.0),
             gridMode: effectiveGridMode,
+            darkMode: isDarkMode,
             gridColor: gridColor,
-            backgroundColor: backgroundRGBA
+            backgroundColor: effectiveBackgroundRGBA
         )
+
+        // Selection handles, marquee, draft dots, and hover cursor stay crisp without dark-mode inversion.
+        var overlayUniforms = uniforms
+        overlayUniforms.gridMode &= ~CameraUniforms.darkModeBit
 
         let hasLiveDrag = !activeDragElementIDs.isEmpty
             && (abs(activeDragOffset.x) > 1e-6 || abs(activeDragOffset.y) > 1e-6)
         var dragUniforms = uniforms
+        var dragOverlayUniforms = overlayUniforms
         if hasLiveDrag {
             dragUniforms.scrollX += activeDragOffset.x
             dragUniforms.scrollY += activeDragOffset.y
+            dragOverlayUniforms.scrollX += activeDragOffset.x
+            dragOverlayUniforms.scrollY += activeDragOffset.y
         }
+        let backgroundRGBA = rawBackgroundRGBA
+        let selectionAccent = isDarkMode
+            ? SIMD4<Float>(0.545, 0.529, 0.961, 1.0)
+            : SIMD4<Float>(0.412, 0.396, 0.859, 1.0)
 
         // 1. Optional dot / line grid pass.
         if effectiveGridMode != .none {
@@ -951,9 +975,10 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
                 if showDraftLinearHandles && (draft.type == .line || draft.type == .arrow) {
                     let handleMesh = Tessellator.tessellateLinearDraftHandles(
                         element: draft,
-                        zoom: Float(camera.zoom)
+                        zoom: Float(camera.zoom),
+                        accentColor: selectionAccent
                     )
-                    encodeTransientMesh(handleMesh, uniforms: &uniforms, encoder: encoder)
+                    encodeTransientMesh(handleMesh, uniforms: &overlayUniforms, encoder: encoder)
                 }
             }
         }
@@ -973,17 +998,19 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
                     selectedIDs: selectedIDs,
                     zoom: Float(camera.zoom),
                     marqueeRect: nil,
-                    focusedLinearPointIndex: focusedLinearPointIndex
+                    focusedLinearPointIndex: focusedLinearPointIndex,
+                    accentColor: selectionAccent
                 )
-                encodeTransientMesh(selectionMesh, uniforms: &dragUniforms, encoder: encoder)
+                encodeTransientMesh(selectionMesh, uniforms: &dragOverlayUniforms, encoder: encoder)
                 if let marqueeRect {
                     let marqueeMesh = Tessellator.tessellateSelection(
                         elements: [],
                         selectedIDs: [],
                         zoom: Float(camera.zoom),
-                        marqueeRect: marqueeRect
+                        marqueeRect: marqueeRect,
+                        accentColor: selectionAccent
                     )
-                    encodeTransientMesh(marqueeMesh, uniforms: &uniforms, encoder: encoder)
+                    encodeTransientMesh(marqueeMesh, uniforms: &overlayUniforms, encoder: encoder)
                 }
             } else {
                 let selectionMesh = Tessellator.tessellateSelection(
@@ -991,9 +1018,10 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
                     selectedIDs: selectedIDs,
                     zoom: Float(camera.zoom),
                     marqueeRect: marqueeRect,
-                    focusedLinearPointIndex: focusedLinearPointIndex
+                    focusedLinearPointIndex: focusedLinearPointIndex,
+                    accentColor: selectionAccent
                 )
-                encodeTransientMesh(selectionMesh, uniforms: &uniforms, encoder: encoder)
+                encodeTransientMesh(selectionMesh, uniforms: &overlayUniforms, encoder: encoder)
             }
         }
 
@@ -1009,10 +1037,10 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             let ringVerts = Tessellator.tessellatePolyline(
                 ringPts,
                 width: 1.5 / safeZoom,
-                color: SIMD4<Float>(0.412, 0.396, 0.859, 0.7),
+                color: SIMD4<Float>(selectionAccent.x, selectionAccent.y, selectionAccent.z, 0.7),
                 closed: true
             )
-            encodeTransientMesh(TessellatedMesh(strokeVertices: ringVerts), uniforms: &uniforms, encoder: encoder)
+            encodeTransientMesh(TessellatedMesh(strokeVertices: ringVerts), uniforms: &overlayUniforms, encoder: encoder)
         }
 
         encoder.endEncoding()

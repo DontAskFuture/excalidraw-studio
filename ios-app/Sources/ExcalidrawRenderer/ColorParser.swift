@@ -80,6 +80,63 @@ public enum ColorParser {
         return cgColor(from: scaled)
     }
 
+    // MARK: - Web-Excalidraw Dark Mode Color Transform (`invert(93%) hue-rotate(180deg)`)
+
+    /// Applies web Excalidraw's exact dark-mode filter (`invert(93%) hue-rotate(180deg)`) to straight RGBA.
+    /// Keeps alpha untouched so `#ffffff` -> `#121212`, `#1e1e1e` -> `#d3d3d3`, and hues remain natural.
+    public static func applyDarkMode(_ rgba: SIMD4<Float>) -> SIMD4<Float> {
+        let r1 = 0.93 - 0.86 * min(max(rgba.x, 0), 1)
+        let g1 = 0.93 - 0.86 * min(max(rgba.y, 0), 1)
+        let b1 = 0.93 - 0.86 * min(max(rgba.z, 0), 1)
+
+        let r2 = min(max(-0.574 * r1 + 1.430 * g1 + 0.144 * b1, 0), 1)
+        let g2 = min(max( 0.426 * r1 + 0.430 * g1 + 0.144 * b1, 0), 1)
+        let b2 = min(max( 0.426 * r1 + 1.430 * g1 - 0.856 * b1, 0), 1)
+        return SIMD4<Float>(r2, g2, b2, rgba.w)
+    }
+
+    /// Exact inverse of `applyDarkMode(_:)`, mapping a dark-mode display color back to canonical light-mode RGBA
+    /// so custom colors chosen in Dark Mode persist cleanly in portable `.excalidraw` JSON.
+    public static func unapplyDarkMode(_ rgba: SIMD4<Float>) -> SIMD4<Float> {
+        let r = min(max(rgba.x, 0), 1)
+        let g = min(max(rgba.y, 0), 1)
+        let b = min(max(rgba.z, 0), 1)
+
+        // hue-rotate(180deg) is its own inverse.
+        let r1 = -0.574 * r + 1.430 * g + 0.144 * b
+        let g1 =  0.426 * r + 0.430 * g + 0.144 * b
+        let b1 =  0.426 * r + 1.430 * g - 0.856 * b
+
+        let r0 = min(max((0.93 - r1) / 0.86, 0), 1)
+        let g0 = min(max((0.93 - g1) / 0.86, 0), 1)
+        let b0 = min(max((0.93 - b1) / 0.86, 0), 1)
+        return SIMD4<Float>(r0, g0, b0, rgba.w)
+    }
+
+    /// Formats straight RGBA into a lowercase 6-digit `#rrggbb` hex string.
+    public static func hexString(from rgba: SIMD4<Float>) -> String {
+        let r = Int((min(max(rgba.x, 0), 1) * 255.0).rounded())
+        let g = Int((min(max(rgba.y, 0), 1) * 255.0).rounded())
+        let b = Int((min(max(rgba.z, 0), 1) * 255.0).rounded())
+        return String(format: "#%02x%02x%02x", r, g, b)
+    }
+
+    /// Transforms a CSS/Excalidraw color string into its dark-mode `#rrggbb` equivalent (preserving transparent/none).
+    public static func darkModeHex(_ raw: String?) -> String {
+        guard let raw, !isTransparent(raw), let parsed = parseRGBA(raw) else {
+            return raw ?? "transparent"
+        }
+        return hexString(from: applyDarkMode(parsed))
+    }
+
+    /// Maps a dark-mode display hex color back to its canonical light-mode `#rrggbb` equivalent.
+    public static func lightModeHexFromDarkDisplay(_ raw: String?) -> String {
+        guard let raw, !isTransparent(raw), let parsed = parseRGBA(raw) else {
+            return raw ?? "#ffffff"
+        }
+        return hexString(from: unapplyDarkMode(parsed))
+    }
+
     private static func parseHex(_ hex: String) -> SIMD4<Float>? {
         let chars = Array(hex)
         switch chars.count {

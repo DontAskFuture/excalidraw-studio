@@ -31,11 +31,13 @@ public struct StudioRootView: View {
     @ObservedObject public var viewModel: WorkspaceViewModel
     @ObservedObject private var sceneStore: SceneStore
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var systemColorScheme
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @State private var showInspector: Bool = true
     @State private var showCodeSheet: Bool = false
     @State private var showSettingsSheet: Bool = false
+    @State private var showAutosavePopover: Bool = false
 
     // Sidebar modal prompt state
     @State private var promptAction: SidebarPromptAction?
@@ -93,6 +95,16 @@ public struct StudioRootView: View {
             canvasDetailWorkspace
         }
         .navigationSplitViewStyle(.balanced)
+        .preferredColorScheme(viewModel.appearanceMode.preferredColorScheme)
+        .onAppear {
+            viewModel.syncEffectiveDarkMode(systemColorScheme: systemColorScheme)
+        }
+        .onChange(of: systemColorScheme) { _, newScheme in
+            viewModel.syncEffectiveDarkMode(systemColorScheme: newScheme)
+        }
+        .onChange(of: viewModel.appearanceMode) { _, _ in
+            viewModel.syncEffectiveDarkMode(systemColorScheme: systemColorScheme)
+        }
         .task {
             await viewModel.bootstrapIfNeeded()
         }
@@ -105,9 +117,11 @@ public struct StudioRootView: View {
         }
         .sheet(isPresented: $showCodeSheet) {
             CodeSyncSheetView(viewModel: viewModel)
+                .preferredColorScheme(viewModel.appearanceMode.preferredColorScheme)
         }
         .sheet(isPresented: $showSettingsSheet) {
             SettingsSheetView(viewModel: viewModel)
+                .preferredColorScheme(viewModel.appearanceMode.preferredColorScheme)
         }
         .sheet(item: $viewModel.shareSheetItem) { item in
             ActivityShareSheet(fileURL: item.url)
@@ -380,6 +394,7 @@ public struct StudioRootView: View {
             MetalCanvasView(
                 sceneStore: sceneStore,
                 gridMode: viewModel.gridMode,
+                isDarkMode: viewModel.effectiveDarkMode,
                 hiddenElementIDs: viewModel.inlineTextSession?.textElementID.map { [$0] } ?? [],
                 isInlineTextEditing: viewModel.inlineTextSession != nil,
                 applePencilOnlyDrawing: viewModel.applePencilOnlyDrawing,
@@ -433,6 +448,7 @@ public struct StudioRootView: View {
                     ),
                     camera: sceneStore.camera,
                     canvasBackgroundHex: sceneStore.document.appState.viewBackgroundColor,
+                    isDarkMode: viewModel.effectiveDarkMode,
                     onCommit: { viewModel.commitInlineTextEdit() }
                 )
                 .ignoresSafeArea(edges: [.bottom])
@@ -448,9 +464,13 @@ public struct StudioRootView: View {
                     if showInspector {
                         InspectorView(
                             sceneStore: sceneStore,
+                            gridMode: $viewModel.gridMode,
+                            isDarkMode: viewModel.effectiveDarkMode,
+                            defaultCanvasBackgroundHex: viewModel.defaultCanvasBackgroundHex,
                             onStyleChanged: { viewModel.scheduleDebouncedAutosave() },
                             onCopySelection: { _ = viewModel.copySelectedElements() },
-                            onPasteClipboard: { _ = viewModel.pasteFromClipboard() }
+                            onPasteClipboard: { _ = viewModel.pasteFromClipboard() },
+                            onSetDefaultBackground: { viewModel.defaultCanvasBackgroundHex = $0 }
                         )
                         .padding(.leading, 12)
                         .padding(.top, 10)
@@ -480,13 +500,13 @@ public struct StudioRootView: View {
                     if viewModel.isSaving {
                         ProgressView()
                             .controlSize(.mini)
-                    } else if sceneStore.isDirty {
+                    } else if viewModel.hasUnsavedChanges {
                         Circle()
                             .fill(StudioPalette.warningOrange)
                             .frame(width: 7, height: 7)
-                            .help("Unsaved changes")
                     }
                 }
+                .help(viewModel.autosaveStatusSummary)
             }
 
             ToolbarItemGroup(placement: .automatic) {
@@ -503,6 +523,16 @@ public struct StudioRootView: View {
                     .padding(.vertical, 4)
                     .background(StudioPalette.liveGreen.opacity(0.14), in: Capsule())
                 }
+
+                Button {
+                    viewModel.toggleDarkMode()
+                } label: {
+                    Label(
+                        viewModel.effectiveDarkMode ? "Light Mode" : "Dark Mode",
+                        systemImage: viewModel.effectiveDarkMode ? "sun.max.fill" : "moon.fill"
+                    )
+                }
+                .help(viewModel.effectiveDarkMode ? "Switch to Light Mode (⌥⌘D)" : "Switch to Dark Mode (⌥⌘D)")
 
                 Button {
                     showInspector.toggle()
@@ -600,23 +630,183 @@ public struct StudioRootView: View {
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            if viewModel.workspaceMode == .remote {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(modeStatusColor)
-                        .frame(width: 7, height: 7)
-                    Text(viewModel.liveSyncState == .connected ? "SSE Live" : viewModel.liveSyncState.rawValue.capitalized)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                autosaveStatusMenu
+
+                if viewModel.workspaceMode == .remote {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(modeStatusColor)
+                            .frame(width: 7, height: 7)
+                        Text(viewModel.liveSyncState == .connected ? "SSE Live" : viewModel.liveSyncState.rawValue.capitalized)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
             }
         }
+    }
+
+    private var autosaveStatusMenu: some View {
+        Button {
+            showAutosavePopover.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                if viewModel.isSaving {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.65)
+                        .frame(width: 10, height: 10)
+                } else if viewModel.hasUnsavedChanges {
+                    Circle()
+                        .fill(StudioPalette.warningOrange)
+                        .frame(width: 7, height: 7)
+                } else if viewModel.isAutosaveEnabled {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(StudioPalette.liveGreen)
+                } else {
+                    Image(systemName: "pause.circle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+
+                Text(viewModel.autosaveStatusBadgeText)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(viewModel.isAutosaveEnabled ? .primary : .secondary)
+
+                if viewModel.isSaving {
+                    Text("• Saving…")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                } else if viewModel.hasUnsavedChanges {
+                    Text("• Unsaved")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(StudioPalette.warningOrange)
+                    if let savedTs = viewModel.formattedLastSavedTimestamp() {
+                        Text("· Last \(savedTs)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                } else if let savedTs = viewModel.formattedLastSavedTimestamp() {
+                    Text("• Saved \(savedTs)")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                } else {
+                    Text("• Not saved yet")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(viewModel.autosaveStatusSummary)
+        .popover(isPresented: $showAutosavePopover, arrowEdge: .bottom) {
+            autosavePopoverContent
+        }
+    }
+
+    private var autosavePopoverContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: viewModel.isAutosaveEnabled ? "checkmark.circle.fill" : "pause.circle.fill")
+                    .foregroundStyle(viewModel.isAutosaveEnabled ? StudioPalette.liveGreen : .secondary)
+                Text(viewModel.autosaveStatusBadgeText)
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Last Saved")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .textCase(.uppercase)
+                if let fullTimestamp = viewModel.formattedLastSavedFullTimestamp {
+                    Text(fullTimestamp)
+                        .font(.system(size: 12, weight: .medium))
+                        .monospacedDigit()
+                } else {
+                    Text("Not saved yet")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Button {
+                showAutosavePopover = false
+                Task {
+                    await viewModel.performSaveNow(force: true)
+                }
+            } label: {
+                HStack {
+                    Label("Save Now", systemImage: "square.and.arrow.down")
+                    Spacer()
+                    Text("⌘S")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(StudioPalette.accentColor)
+            .controlSize(.small)
+            .disabled(viewModel.selectedSceneSlug == nil || viewModel.isSaving)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Auto-Save Interval")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .textCase(.uppercase)
+
+                ForEach(AutosaveInterval.allCases) { option in
+                    Button {
+                        viewModel.autosaveInterval = option
+                        showAutosavePopover = false
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: viewModel.autosaveInterval == option ? "checkmark" : "")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(StudioPalette.accentColor)
+                                .frame(width: 14)
+                            Text(option.displayName)
+                                .font(.system(size: 12))
+                            Spacer()
+                        }
+                        .padding(.vertical, 3)
+                        .padding(.horizontal, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(viewModel.autosaveInterval == option ? StudioPalette.accentColor.opacity(0.12) : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 230)
     }
 
     // MARK: Helpers
@@ -668,12 +858,15 @@ private struct InlineTextEditorOverlay: View {
     @Binding var session: InlineTextEditSession
     let camera: CanvasCamera
     let canvasBackgroundHex: String
+    let isDarkMode: Bool
     let onCommit: () -> Void
 
     var body: some View {
         let zoom = CGFloat(max(camera.zoom, 0.1))
         let scaledFontSize = max(CGFloat(session.fontSize) * zoom, 6.0)
         let layout = computeOverlayGeometry(zoom: zoom, scaledFontSize: scaledFontSize)
+        let displayTextColorHex = isDarkMode ? ColorParser.darkModeHex(session.textColorHex) : session.textColorHex
+        let displayBackgroundHex = isDarkMode ? ColorParser.darkModeHex(canvasBackgroundHex) : canvasBackgroundHex
 
         ZStack(alignment: .topLeading) {
             // Transparent click/tap-outside catcher commits seamlessly like web Excalidraw.
@@ -687,7 +880,7 @@ private struct InlineTextEditorOverlay: View {
                 text: $session.text,
                 fontFamily: session.fontFamily,
                 fontSize: scaledFontSize,
-                textColorHex: session.textColorHex,
+                textColorHex: displayTextColorHex,
                 textAlign: session.textAlign,
                 centerVertically: layout.centerVertically,
                 onCommit: onCommit
@@ -696,7 +889,7 @@ private struct InlineTextEditorOverlay: View {
             .background {
                 if layout.drawsArrowPill {
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(Color(studioHex: canvasBackgroundHex).opacity(0.92))
+                        .fill(Color(studioHex: displayBackgroundHex).opacity(0.92))
                 }
             }
             .rotationEffect(Angle(radians: session.containerAngle))

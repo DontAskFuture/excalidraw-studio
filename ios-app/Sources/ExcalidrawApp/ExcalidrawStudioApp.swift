@@ -1,4 +1,5 @@
 import ExcalidrawCore
+import ExcalidrawRenderer
 import SwiftUI
 
 /// Reactive menu commands observing `SceneStore` directly so Undo, Redo, Duplicate, and Delete
@@ -90,6 +91,19 @@ public struct ExcalidrawStudioApp: App {
                     viewModel.fitToContent()
                 }
                 .keyboardShortcut("1", modifiers: .command)
+
+                Divider()
+
+                Button(viewModel.effectiveDarkMode ? "Switch to Light Mode" : "Switch to Dark Mode") {
+                    viewModel.toggleDarkMode()
+                }
+                .keyboardShortcut("d", modifiers: [.command, .option])
+
+                Menu("Canvas Grid") {
+                    Button("None") { viewModel.gridMode = .none }
+                    Button("Dots") { viewModel.gridMode = .dots }
+                    Button("Lines") { viewModel.gridMode = .lines }
+                }
             }
         }
     }

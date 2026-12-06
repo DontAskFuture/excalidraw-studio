@@ -63,6 +63,9 @@ public enum CanvasGridMode: UInt32, Sendable, Equatable, CaseIterable {
 ///
 /// Explicit field ordering guarantees 0 bytes of implicit padding and a 64-byte stride.
 public struct CameraUniforms: Sendable, Equatable {
+    /// Bitmask bit in `gridMode` enabling Excalidraw's GPU dark-mode color transform (`invert(93%) hue-rotate(180deg)`).
+    public static let darkModeBit: UInt32 = 1 << 8
+
     /// Viewport size in points (offset 0, 8 bytes).
     public var viewportSize: SIMD2<Float>
     /// Camera horizontal offset in scene coordinates (offset 8, 4 bytes).
@@ -75,7 +78,7 @@ public struct CameraUniforms: Sendable, Equatable {
     public var pixelScale: Float
     /// Base grid cell spacing in scene units (offset 24, 4 bytes).
     public var gridSpacing: Float
-    /// Active grid rendering mode (`CanvasGridMode.rawValue`; offset 28, 4 bytes).
+    /// Low byte: `CanvasGridMode.rawValue`; bit 8 (`0x100`): GPU dark-mode color filter flag (offset 28, 4 bytes).
     public var gridMode: UInt32
     /// Subtle grid dot/line color as straight RGBA (offset 32, 16 bytes).
     public var gridColor: SIMD4<Float>
@@ -90,6 +93,7 @@ public struct CameraUniforms: Sendable, Equatable {
         pixelScale: Float = 2.0,
         gridSpacing: Float = 20.0,
         gridMode: CanvasGridMode = .none,
+        darkMode: Bool = false,
         gridColor: SIMD4<Float> = SIMD4<Float>(0.55, 0.58, 0.62, 0.35),
         backgroundColor: SIMD4<Float> = SIMD4<Float>(1, 1, 1, 1)
     ) {
@@ -99,7 +103,7 @@ public struct CameraUniforms: Sendable, Equatable {
         self.zoom = zoom
         self.pixelScale = pixelScale
         self.gridSpacing = gridSpacing
-        self.gridMode = gridMode.rawValue
+        self.gridMode = gridMode.rawValue | (darkMode ? Self.darkModeBit : 0)
         self.gridColor = gridColor
         self.backgroundColor = backgroundColor
     }
@@ -145,6 +149,15 @@ inline float2 sceneToNDC(float2 scenePos, constant CameraUniforms& u) {
     return ndc;
 }
 
+inline float3 applyExcalidrawDarkMode(float3 rgb) {
+    float3 inv = 0.93f - 0.86f * clamp(rgb, 0.0f, 1.0f);
+    float3 rot;
+    rot.r = -0.574f * inv.r + 1.430f * inv.g + 0.144f * inv.b;
+    rot.g =  0.426f * inv.r + 0.430f * inv.g + 0.144f * inv.b;
+    rot.b =  0.426f * inv.r + 1.430f * inv.g - 0.856f * inv.b;
+    return clamp(rot, 0.0f, 1.0f);
+}
+
 // MARK: - Filled Polygons & Triangles
 
 struct FillVertexOut {
@@ -158,9 +171,10 @@ vertex FillVertexOut fillVertex(
     uint vid [[vertex_id]]
 ) {
     CanvasVertex v = vertices[vid];
+    bool darkMode = (uniforms.gridMode & 0x100u) != 0u;
     FillVertexOut out;
     out.position = float4(sceneToNDC(v.position, uniforms), 0.0f, 1.0f);
-    out.color = v.color;
+    out.color = darkMode ? float4(applyExcalidrawDarkMode(v.color.rgb), v.color.a) : v.color;
     return out;
 }
 
@@ -187,8 +201,9 @@ vertex StrokeVertexOut strokeVertex(
     uint vid [[vertex_id]]
 ) {
     CanvasVertex v = vertices[vid];
+    bool darkMode = (uniforms.gridMode & 0x100u) != 0u;
     StrokeVertexOut out;
-    out.color = v.color;
+    out.color = darkMode ? float4(applyExcalidrawDarkMode(v.color.rgb), v.color.a) : v.color;
     out.flags = v.flags;
 
     float scalePx = max(uniforms.zoom * uniforms.pixelScale, 0.001f);
@@ -255,7 +270,8 @@ fragment float4 gridFragment(
     GridVertexOut in [[stage_in]],
     constant CameraUniforms& uniforms [[buffer(1)]]
 ) {
-    if (uniforms.gridMode == 0u) {
+    uint mode = uniforms.gridMode & 0xFFu;
+    if (mode == 0u) {
         discard_fragment();
     }
 
@@ -276,12 +292,12 @@ fragment float4 gridFragment(
     float2 deltaPx = abs(scenePos - nearest) * zoom * pixelScale;
 
     float coverage = 0.0f;
-    if (uniforms.gridMode == 1u) {
+    if (mode == 1u) {
         // Subtle Excalidraw dot grid
         float distPx = length(deltaPx);
         float radiusPx = max(1.0f, 1.15f * pixelScale);
         coverage = 1.0f - smoothstep(radiusPx - 0.55f, radiusPx + 0.55f, distPx);
-    } else if (uniforms.gridMode == 2u) {
+    } else if (mode == 2u) {
         // Subtle crisp line grid
         float minDistPx = min(deltaPx.x, deltaPx.y);
         float halfLinePx = max(0.5f, 0.5f * pixelScale * 0.65f);
@@ -310,10 +326,14 @@ vertex TexturedVertexOut texturedVertex(
     uint vid [[vertex_id]]
 ) {
     CanvasVertex v = vertices[vid];
+    bool darkMode = (uniforms.gridMode & 0x100u) != 0u;
     TexturedVertexOut out;
     out.position = float4(sceneToNDC(v.position, uniforms), 0.0f, 1.0f);
     out.uv = v.uv;
-    out.color = v.color;
+    // Transform single-channel CoreText glyph masks (flags == 4u) in dark mode while keeping raster images untouched.
+    out.color = (darkMode && v.flags == 4u)
+        ? float4(applyExcalidrawDarkMode(v.color.rgb), v.color.a)
+        : v.color;
     out.flags = v.flags;
     return out;
 }

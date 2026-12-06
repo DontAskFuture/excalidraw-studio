@@ -1,5 +1,6 @@
 import CoreGraphics
 import ExcalidrawCore
+import ExcalidrawSync
 import Foundation
 import Testing
 @testable import ExcalidrawApp
@@ -104,4 +105,60 @@ struct CanvasInteractionTests {
         #expect(controller.handleDeleteKey() == true)
         #expect(store.document.activeElements.isEmpty)
     }
+
+    @MainActor
+    @Test("Default board is dots on white and dark mode plus default background persist cleanly")
+    func defaultBoardIsDotsOnWhiteAndDarkModePersists() async throws {
+        let suiteName = "dev.excalidraw.studio.tests.theme.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("excalidraw-theme-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let localStore = LocalFileWorkspaceStore(rootURL: tempDir)
+
+        let vm = WorkspaceViewModel(userDefaults: defaults, initialClient: localStore)
+        // Fresh default: Dots grid on White (#ffffff) board, System appearance.
+        #expect(vm.gridMode.rawValue == 1) // CanvasGridMode.dots
+        #expect(vm.defaultCanvasBackgroundHex == "#ffffff")
+        #expect(vm.appearanceMode == .system)
+
+        // Toggle Dark Mode and change default background + grid style.
+        vm.toggleDarkMode()
+        #expect(vm.appearanceMode == .dark)
+        #expect(vm.effectiveDarkMode == true)
+        vm.defaultCanvasBackgroundHex = "#fff9db"
+        vm.setCanvasBackground("#e7f5ff")
+        #expect(vm.sceneStore.document.appState.viewBackgroundColor == "#e7f5ff")
+
+        // Creating a new scene inherits defaultCanvasBackgroundHex.
+        let project = try await localStore.createProject(name: "Theme Test")
+        await vm.createScene(inProject: project.slug, name: "Warm Scene")
+        #expect(vm.sceneStore.document.appState.viewBackgroundColor == "#fff9db")
+
+        // New ViewModel reading the same UserDefaults restores Dark Mode & default background.
+        let restored = WorkspaceViewModel(userDefaults: defaults, initialClient: localStore)
+        #expect(restored.appearanceMode == .dark)
+        #expect(restored.effectiveDarkMode == true)
+        #expect(restored.defaultCanvasBackgroundHex == "#fff9db")
+    }
+
+    #if os(macOS)
+    @MainActor
+    @Test("macOS hover tracks paste cursor silently without drawing the Metal hover ring")
+    func macOSHoverDisablesMetalCursorRing() {
+        let store = SceneStore()
+        let controller = CanvasInteractionController(sceneStore: store, renderer: nil)
+        #expect(controller.showsMetalHoverCursor == false)
+
+        controller.handleHover(viewPoint: CGPoint(x: 160, y: 220))
+        #expect(controller.lastHoverScenePoint != nil)
+        #expect(controller.hasActiveMetalHoverCursor == false)
+
+        controller.handleHover(viewPoint: nil)
+        #expect(controller.lastHoverScenePoint == nil)
+        #expect(controller.hasActiveMetalHoverCursor == false)
+    }
+    #endif
 }

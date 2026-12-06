@@ -75,6 +75,18 @@ final class CanvasInteractionController {
     private var transientOverrides: [String: ExcalidrawElement] = [:]
     private var focusedLinearPointIndex: Int?
 
+    #if os(macOS)
+    /// On macOS the system hardware `NSCursor` already tracks the pointer at zero latency;
+    /// drawing a second Metal hover ring adds frame lag, extra GPU redraws, and can stick over HUD overlays.
+    var showsMetalHoverCursor: Bool = false
+    #else
+    var showsMetalHoverCursor: Bool = true
+    #endif
+
+    var hasActiveMetalHoverCursor: Bool {
+        renderer?.hoverCursorScenePoint != nil
+    }
+
     var isCreatingMultiPointLinear: Bool {
         if case .creatingMultiPointLinear = mode { return true }
         return false
@@ -93,7 +105,7 @@ final class CanvasInteractionController {
         self.lastSyncedStoreCamera = sceneStore.camera
     }
 
-    func syncRendererState(gridMode: CanvasGridMode, hiddenElementIDs: Set<String> = []) {
+    func syncRendererState(gridMode: CanvasGridMode, isDarkMode: Bool = false, hiddenElementIDs: Set<String> = []) {
         self.hiddenElementIDs = hiddenElementIDs
         if case .creatingMultiPointLinear(let tool, _, _, _) = mode, sceneStore.activeTool != tool {
             finishMultiPointLinear(commitTrailingPoint: nil, switchToSelect: false)
@@ -111,6 +123,7 @@ final class CanvasInteractionController {
             lastSyncedStoreCamera = sceneStore.camera
         }
         renderer?.gridMode = gridMode
+        renderer?.isDarkMode = isDarkMode
         renderer?.activeDragElementIDs = activeDragElementIDs
         renderer?.activeDragOffset = activeDragOffset
         renderer?.transientOverrides = transientOverrides
@@ -885,12 +898,27 @@ final class CanvasInteractionController {
     func handleHover(viewPoint: CGPoint?) {
         guard let viewPoint else {
             lastHoverScenePoint = nil
-            renderer?.hoverCursorScenePoint = nil
+            if renderer?.hoverCursorScenePoint != nil {
+                renderer?.hoverCursorScenePoint = nil
+            }
             return
         }
         let scenePt = liveCamera.screenToScene(viewPoint)
         lastHoverScenePoint = scenePt
-        renderer?.hoverCursorScenePoint = scenePt
+
+        if showsMetalHoverCursor {
+            renderer?.hoverCursorScenePoint = scenePt
+            switch sceneStore.activeTool {
+            case .eraser:
+                renderer?.hoverCursorRadius = 11.0
+            case .freedraw:
+                renderer?.hoverCursorRadius = Float(max(3.0, sceneStore.activeStrokeWidth * 1.5))
+            default:
+                renderer?.hoverCursorRadius = 5.5
+            }
+        } else if renderer?.hoverCursorScenePoint != nil {
+            renderer?.hoverCursorScenePoint = nil
+        }
 
         if case .creatingMultiPointLinear(let tool, let points, _, let startBindingID) = mode {
             let tolerance = max(8.0 / max(liveCamera.zoom, 0.2), 6.0)
@@ -909,15 +937,6 @@ final class CanvasInteractionController {
                 endBindingID: endBindingID
             )
             pushTransientStateToRenderer()
-        }
-
-        switch sceneStore.activeTool {
-        case .eraser:
-            renderer?.hoverCursorRadius = 11.0
-        case .freedraw:
-            renderer?.hoverCursorRadius = Float(max(3.0, sceneStore.activeStrokeWidth * 1.5))
-        default:
-            renderer?.hoverCursorRadius = 5.5
         }
     }
 
@@ -1793,6 +1812,7 @@ final class InteractiveMetalUIView: MTKView, UIGestureRecognizerDelegate, UIPenc
 public struct MetalCanvasView: UIViewRepresentable {
     @ObservedObject public var sceneStore: SceneStore
     public var gridMode: CanvasGridMode
+    public var isDarkMode: Bool
     public var hiddenElementIDs: Set<String>
     public var isInlineTextEditing: Bool
     public var applePencilOnlyDrawing: Bool
@@ -1807,6 +1827,7 @@ public struct MetalCanvasView: UIViewRepresentable {
     public init(
         sceneStore: SceneStore,
         gridMode: CanvasGridMode = .dots,
+        isDarkMode: Bool = false,
         hiddenElementIDs: Set<String> = [],
         isInlineTextEditing: Bool = false,
         applePencilOnlyDrawing: Bool = true,
@@ -1820,6 +1841,7 @@ public struct MetalCanvasView: UIViewRepresentable {
     ) {
         self.sceneStore = sceneStore
         self.gridMode = gridMode
+        self.isDarkMode = isDarkMode
         self.hiddenElementIDs = hiddenElementIDs
         self.isInlineTextEditing = isInlineTextEditing
         self.applePencilOnlyDrawing = applePencilOnlyDrawing
@@ -1854,6 +1876,7 @@ public struct MetalCanvasView: UIViewRepresentable {
         context.coordinator.interactionController.canPasteClipboard = canPasteClipboard
         context.coordinator.interactionController.syncRendererState(
             gridMode: gridMode,
+            isDarkMode: isDarkMode,
             hiddenElementIDs: hiddenElementIDs
         )
         return view
@@ -1873,6 +1896,7 @@ public struct MetalCanvasView: UIViewRepresentable {
         context.coordinator.interactionController.canPasteClipboard = canPasteClipboard
         context.coordinator.interactionController.syncRendererState(
             gridMode: gridMode,
+            isDarkMode: isDarkMode,
             hiddenElementIDs: hiddenElementIDs
         )
     }
@@ -1933,10 +1957,43 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
     private var trackingAreaRef: NSTrackingArea?
     private var lastReportedSize: CGSize = .zero
     private var isMiddleMousePanning: Bool = false
+    private var isHandPanning: Bool = false
     private var lastMiddleMousePoint: CGPoint = .zero
     private var spacebarPreviousTool: ToolType?
+    private var lastCursorTool: ToolType?
 
     override var acceptsFirstResponder: Bool { true }
+
+    private func cursorForCurrentTool() -> NSCursor {
+        if isMiddleMousePanning || isHandPanning {
+            return .closedHand
+        }
+        guard let tool = interactionController?.sceneStore.activeTool else {
+            return .arrow
+        }
+        switch tool {
+        case .select:
+            return .arrow
+        case .hand:
+            return .openHand
+        case .text:
+            return .iBeam
+        case .rectangle, .diamond, .ellipse, .arrow, .line, .freedraw, .eraser:
+            return .crosshair
+        }
+    }
+
+    func refreshCursorIfNeeded(force: Bool = false) {
+        let currentTool = interactionController?.sceneStore.activeTool
+        guard force || currentTool != lastCursorTool else { return }
+        lastCursorTool = currentTool
+        window?.invalidateCursorRects(for: self)
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: cursorForCurrentTool())
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -1986,8 +2043,9 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
     private func restoreSpacebarToolIfNeeded() {
         guard let previous = spacebarPreviousTool else { return }
         spacebarPreviousTool = nil
+        isHandPanning = false
         interactionController?.sceneStore.activeTool = previous
-        NSCursor.arrow.set()
+        refreshCursorIfNeeded(force: true)
     }
 
     private func selectTool(_ tool: ToolType) {
@@ -1997,6 +2055,7 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
             controller.sceneStore.clearSelection()
         }
         controller.renderer?.selectedIDs = controller.sceneStore.selectedElementIDs
+        refreshCursorIfNeeded(force: true)
     }
 
     override func selectAll(_ sender: Any?) {
@@ -2163,6 +2222,10 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
             return
         }
         let additive = event.modifierFlags.contains(.shift)
+        if interactionController?.sceneStore.activeTool == .hand {
+            isHandPanning = true
+            NSCursor.closedHand.set()
+        }
         interactionController?.handlePointerDown(
             viewPoint: loc,
             pressure: Double(max(event.pressure, 0.5)),
@@ -2183,6 +2246,10 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
     override func mouseUp(with event: NSEvent) {
         let loc = flippedPoint(from: event)
         interactionController?.handlePointerUp(viewPoint: loc)
+        if isHandPanning {
+            isHandPanning = false
+            refreshCursorIfNeeded(force: true)
+        }
     }
 
     override func otherMouseDown(with event: NSEvent) {
@@ -2218,6 +2285,7 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
         isMiddleMousePanning = false
         interactionController?.flushCameraToStoreImmediately()
         NSCursor.pop()
+        refreshCursorIfNeeded(force: true)
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -2266,6 +2334,7 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
             if !event.isARepeat && spacebarPreviousTool == nil {
                 spacebarPreviousTool = controller.sceneStore.activeTool
                 controller.sceneStore.activeTool = .hand
+                refreshCursorIfNeeded(force: true)
                 NSCursor.openHand.set()
             }
             return
@@ -2281,6 +2350,7 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
             controller.sceneStore.clearSelection()
             controller.sceneStore.activeTool = .select
             controller.syncSelectionToRenderer()
+            refreshCursorIfNeeded(force: true)
             return
         }
 
@@ -2351,6 +2421,7 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
 public struct MetalCanvasView: NSViewRepresentable {
     @ObservedObject public var sceneStore: SceneStore
     public var gridMode: CanvasGridMode
+    public var isDarkMode: Bool
     public var hiddenElementIDs: Set<String>
     public var isInlineTextEditing: Bool
     public var applePencilOnlyDrawing: Bool
@@ -2365,6 +2436,7 @@ public struct MetalCanvasView: NSViewRepresentable {
     public init(
         sceneStore: SceneStore,
         gridMode: CanvasGridMode = .dots,
+        isDarkMode: Bool = false,
         hiddenElementIDs: Set<String> = [],
         isInlineTextEditing: Bool = false,
         applePencilOnlyDrawing: Bool = true,
@@ -2378,6 +2450,7 @@ public struct MetalCanvasView: NSViewRepresentable {
     ) {
         self.sceneStore = sceneStore
         self.gridMode = gridMode
+        self.isDarkMode = isDarkMode
         self.hiddenElementIDs = hiddenElementIDs
         self.isInlineTextEditing = isInlineTextEditing
         self.applePencilOnlyDrawing = applePencilOnlyDrawing
@@ -2411,6 +2484,7 @@ public struct MetalCanvasView: NSViewRepresentable {
         context.coordinator.interactionController.canPasteClipboard = canPasteClipboard
         context.coordinator.interactionController.syncRendererState(
             gridMode: gridMode,
+            isDarkMode: isDarkMode,
             hiddenElementIDs: hiddenElementIDs
         )
         return view
@@ -2419,6 +2493,7 @@ public struct MetalCanvasView: NSViewRepresentable {
     public func updateNSView(_ nsView: MTKView, context: Context) {
         if let interactive = nsView as? InteractiveMetalNSView {
             interactive.onViewportSizeChanged = onViewportSizeChanged
+            interactive.refreshCursorIfNeeded()
         }
         context.coordinator.interactionController.isInlineTextEditing = isInlineTextEditing
         context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
@@ -2429,6 +2504,7 @@ public struct MetalCanvasView: NSViewRepresentable {
         context.coordinator.interactionController.canPasteClipboard = canPasteClipboard
         context.coordinator.interactionController.syncRendererState(
             gridMode: gridMode,
+            isDarkMode: isDarkMode,
             hiddenElementIDs: hiddenElementIDs
         )
     }

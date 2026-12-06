@@ -1,24 +1,42 @@
 import SwiftUI
 import ExcalidrawCore
+import ExcalidrawRenderer
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
 
 /// Compact Excalidraw-style floating inspector for stroke/fill color, stroke width,
-/// stroke style, fill style, roughness, opacity, and selection actions.
+/// stroke style, fill style, roughness, opacity, canvas background/grid, and selection actions.
 public struct InspectorView: View {
     @ObservedObject public var sceneStore: SceneStore
+    @Binding public var gridMode: CanvasGridMode
+    public var isDarkMode: Bool
+    public var defaultCanvasBackgroundHex: String
     public var onStyleChanged: () -> Void
     public var onCopySelection: (() -> Void)?
     public var onPasteClipboard: (() -> Void)?
+    public var onSetDefaultBackground: ((String) -> Void)?
 
     public init(
         sceneStore: SceneStore,
+        gridMode: Binding<CanvasGridMode> = .constant(.dots),
+        isDarkMode: Bool = false,
+        defaultCanvasBackgroundHex: String = "#ffffff",
         onStyleChanged: @escaping () -> Void = {},
         onCopySelection: (() -> Void)? = nil,
-        onPasteClipboard: (() -> Void)? = nil
+        onPasteClipboard: (() -> Void)? = nil,
+        onSetDefaultBackground: ((String) -> Void)? = nil
     ) {
         self.sceneStore = sceneStore
+        self._gridMode = gridMode
+        self.isDarkMode = isDarkMode
+        self.defaultCanvasBackgroundHex = defaultCanvasBackgroundHex
         self.onStyleChanged = onStyleChanged
         self.onCopySelection = onCopySelection
         self.onPasteClipboard = onPasteClipboard
+        self.onSetDefaultBackground = onSetDefaultBackground
     }
 
     private var primarySelection: ExcalidrawElement? {
@@ -247,10 +265,40 @@ public struct InspectorView: View {
                         }
                         sectionLabel("Canvas Background")
                         HStack(spacing: 6) {
-                            canvasBackgroundChip(hex: "#ffffff", label: "White")
-                            canvasBackgroundChip(hex: "#f8f9fa", label: "Light")
+                            canvasBackgroundChip(hex: "#ffffff", label: isDarkMode ? "Dark" : "White")
+                            canvasBackgroundChip(hex: "#f8f9fa", label: isDarkMode ? "Slate" : "Light")
                             canvasBackgroundChip(hex: "#fff9db", label: "Warm")
-                            canvasBackgroundChip(hex: "#121212", label: "Dark")
+                            canvasBackgroundChip(hex: "#e7f5ff", label: "Blue")
+                            canvasBackgroundChip(hex: "#ebfbee", label: "Mint")
+                        }
+
+                        HStack(spacing: 8) {
+                            ColorPicker(
+                                "Custom",
+                                selection: canvasBackgroundColorBinding,
+                                supportsOpacity: false
+                            )
+                            .font(.system(size: 11, weight: .medium))
+
+                            Spacer(minLength: 4)
+
+                            if let onSetDefaultBackground,
+                               sceneStore.document.appState.viewBackgroundColor.lowercased() != defaultCanvasBackgroundHex.lowercased() {
+                                Button("Set Default") {
+                                    onSetDefaultBackground(sceneStore.document.appState.viewBackgroundColor)
+                                }
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(StudioPalette.accentColor)
+                                .buttonStyle(.plain)
+                                .help("Use this background color for newly created scenes")
+                            }
+                        }
+
+                        sectionLabel("Canvas Grid")
+                        HStack(spacing: 6) {
+                            gridModeChip(label: "None", mode: .none, symbol: "square")
+                            gridModeChip(label: "Dots", mode: .dots, symbol: "circle.grid.2x2.fill")
+                            gridModeChip(label: "Lines", mode: .lines, symbol: "grid")
                         }
                     }
                 }
@@ -385,8 +433,9 @@ public struct InspectorView: View {
                             }
                             .stroke(Color.red.opacity(0.75), lineWidth: 1.5)
                         } else {
+                            let displayHex = isDarkMode ? ColorParser.darkModeHex(swatch.hex) : swatch.hex
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(Color(studioHex: swatch.hex))
+                                .fill(Color(studioHex: displayHex))
                         }
                     }
                     .frame(height: 24)
@@ -516,25 +565,88 @@ public struct InspectorView: View {
         .buttonStyle(.plain)
     }
 
+    private var canvasBackgroundColorBinding: Binding<Color> {
+        Binding(
+            get: {
+                let stored = sceneStore.document.appState.viewBackgroundColor
+                let displayHex = isDarkMode ? ColorParser.darkModeHex(stored) : stored
+                return Color(studioHex: displayHex)
+            },
+            set: { newColor in
+                guard let pickedHex = Self.hexString(from: newColor) else { return }
+                let canonicalHex = isDarkMode ? ColorParser.lightModeHexFromDarkDisplay(pickedHex) : pickedHex
+                if canonicalHex.lowercased() != sceneStore.document.appState.viewBackgroundColor.lowercased() {
+                    sceneStore.setViewBackgroundColor(canonicalHex)
+                    onStyleChanged()
+                }
+            }
+        )
+    }
+
     private func canvasBackgroundChip(hex: String, label: String) -> some View {
         let isSelected = sceneStore.document.appState.viewBackgroundColor.lowercased() == hex.lowercased()
+        let displayHex = isDarkMode ? ColorParser.darkModeHex(hex) : hex
         return Button {
             sceneStore.setViewBackgroundColor(hex)
             onStyleChanged()
         } label: {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(Color(studioHex: hex))
+                .fill(Color(studioHex: displayHex))
                 .frame(height: 24)
                 .overlay(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .strokeBorder(
-                            isSelected ? StudioPalette.accentColor : Color.primary.opacity(0.2),
-                            lineWidth: isSelected ? 2 : 1
+                            isSelected ? StudioPalette.accentColor : Color.primary.opacity(0.22),
+                            lineWidth: isSelected ? 2.2 : 1
                         )
                 )
         }
         .buttonStyle(.plain)
+        .help("Canvas \(label)")
         .accessibilityLabel("Canvas \(label)")
+    }
+
+    private func gridModeChip(label: String, mode: CanvasGridMode, symbol: String) -> some View {
+        let isSelected = gridMode == mode
+        return Button {
+            gridMode = mode
+        } label: {
+            VStack(spacing: 2) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11))
+                Text(label)
+                    .font(.system(size: 10, weight: .medium))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .foregroundStyle(isSelected ? Color.white : Color.primary)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isSelected ? StudioPalette.accentColor : Color.primary.opacity(0.06))
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private static func hexString(from color: Color) -> String? {
+        #if canImport(AppKit)
+        guard let rgb = NSColor(color).usingColorSpace(.sRGB) else { return nil }
+        let r = Int((min(max(rgb.redComponent, 0), 1) * 255.0).rounded())
+        let g = Int((min(max(rgb.greenComponent, 0), 1) * 255.0).rounded())
+        let b = Int((min(max(rgb.blueComponent, 0), 1) * 255.0).rounded())
+        return String(format: "#%02x%02x%02x", r, g, b)
+        #elseif canImport(UIKit)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        guard UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a) else { return nil }
+        return String(
+            format: "#%02x%02x%02x",
+            Int((min(max(r, 0), 1) * 255.0).rounded()),
+            Int((min(max(g, 0), 1) * 255.0).rounded()),
+            Int((min(max(b, 0), 1) * 255.0).rounded())
+        )
+        #else
+        return nil
+        #endif
     }
 }
 

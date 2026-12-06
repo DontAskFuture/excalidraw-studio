@@ -232,4 +232,61 @@ struct AutosaveTests {
         #expect(await spy.saveCount == 1)
         #expect(!vm.hasUnsavedChanges)
     }
+
+    @Test("Autosave status badge and last-saved timestamp initialize on open and refresh on save")
+    @MainActor
+    func statusBadgeAndLastSavedTimestampLifecycle() async throws {
+        let spy = SpyWorkspaceClient()
+        let vm = WorkspaceViewModel(
+            userDefaults: makeIsolatedDefaults(),
+            initialClient: spy,
+            autosaveDelayOverrideNanoseconds: 30_000_000
+        )
+
+        #expect(vm.isAutosaveEnabled)
+        #expect(vm.autosaveStatusBadgeText == "Auto-Save On (5s)")
+        #expect(vm.lastSavedAt == nil)
+        #expect(vm.formattedLastSavedTimestamp() == nil)
+
+        // Opening an existing saved scene hydrates `lastSavedAt` from `SceneMeta.updatedAt`.
+        await vm.bootstrapIfNeeded()
+        let initialSavedAt = try #require(vm.lastSavedAt)
+        #expect(initialSavedAt == Date(timeIntervalSince1970: 1))
+        let initialFormatted = try #require(vm.formattedLastSavedTimestamp())
+        #expect(!initialFormatted.isEmpty)
+
+        // Turning Auto-Save off updates status badge immediately.
+        vm.autosaveInterval = .off
+        #expect(!vm.isAutosaveEnabled)
+        #expect(vm.autosaveStatusBadgeText == "Auto-Save Off")
+        vm.autosaveInterval = .twoSeconds
+        #expect(vm.isAutosaveEnabled)
+        #expect(vm.autosaveStatusBadgeText == "Auto-Save On (2s)")
+
+        // Editing and saving refreshes `lastSavedAt`, formatted timestamp, and cached `SceneMeta.updatedAt`.
+        let beforeSave = Date()
+        vm.sceneStore.addElement(ExcalidrawElement.makeRectangle(id: "ts-1", x: 10, y: 10, width: 60, height: 40))
+        #expect(vm.hasUnsavedChanges)
+        #expect(vm.autosaveStatusSummary.contains("Unsaved changes"))
+
+        await vm.performSaveNow(force: false)
+        #expect(!vm.hasUnsavedChanges)
+        #expect(!vm.hasScheduledAutosaveTimer)
+
+        let refreshedSavedAt = try #require(vm.lastSavedAt)
+        #expect(refreshedSavedAt >= beforeSave.addingTimeInterval(-1))
+        #expect(vm.currentSceneMeta?.updatedAt == 1)
+
+        // Second edit + save verifies `currentSceneMeta.updatedAt` advances in-memory.
+        vm.sceneStore.addElement(ExcalidrawElement.makeRectangle(id: "ts-2", x: 90, y: 10, width: 60, height: 40))
+        await vm.performSaveNow(force: false)
+        #expect(vm.currentSceneMeta?.updatedAt == 2)
+
+        let sameDayFormatted = try #require(vm.formattedLastSavedTimestamp(referenceDate: refreshedSavedAt))
+        let fullFormatted = try #require(vm.formattedLastSavedFullTimestamp)
+        #expect(!sameDayFormatted.isEmpty)
+        #expect(!fullFormatted.isEmpty)
+        #expect(vm.autosaveStatusSummary.contains("Auto-Save On (2s)"))
+        #expect(vm.autosaveStatusSummary.contains("Last saved"))
+    }
 }

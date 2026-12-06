@@ -171,16 +171,62 @@ public struct SettingsSheetView: View {
                     .tint(StudioPalette.accentColor)
                     #endif
 
+                    VStack(alignment: .leading, spacing: 6) {
+                        Picker("Appearance", selection: $viewModel.appearanceMode) {
+                            ForEach(StudioAppearanceMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        Text("Dark Mode applies Excalidraw's color-preserving dark theme to the UI and Metal canvas while keeping saved .excalidraw files 100% portable.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+
                     Picker("Canvas Grid", selection: $viewModel.gridMode) {
                         Text("None").tag(CanvasGridMode.none)
-                        Text("Dots").tag(CanvasGridMode.dots)
+                        Text("Dots (Default)").tag(CanvasGridMode.dots)
                         Text("Lines").tag(CanvasGridMode.lines)
                     }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Default Board Background")
+                            Spacer()
+                            HStack(spacing: 6) {
+                                defaultBgChip(hex: "#ffffff", label: "White")
+                                defaultBgChip(hex: "#f8f9fa", label: "Light")
+                                defaultBgChip(hex: "#fff9db", label: "Warm")
+                                defaultBgChip(hex: "#e7f5ff", label: "Blue")
+                                defaultBgChip(hex: "#ebfbee", label: "Mint")
+                            }
+                        }
+                        Text("Default is Dots on a White board (#ffffff). New scenes inherit this background; change the current scene anytime in the Inspector.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
 
                     VStack(alignment: .leading, spacing: 4) {
                         Picker("Autosave", selection: $viewModel.autosaveInterval) {
                             ForEach(AutosaveInterval.allCases) { option in
                                 Text(option.displayName).tag(option)
+                            }
+                        }
+                        HStack(spacing: 6) {
+                            Image(systemName: viewModel.isAutosaveEnabled ? "checkmark.circle.fill" : "pause.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(viewModel.isAutosaveEnabled ? StudioPalette.liveGreen : .secondary)
+                            if let savedTs = viewModel.formattedLastSavedFullTimestamp {
+                                Text("\(viewModel.autosaveStatusBadgeText) · Last saved \(savedTs)")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            } else {
+                                Text("\(viewModel.autosaveStatusBadgeText) · Not saved yet")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
                             }
                         }
                         Text("Only runs while you have unsaved edits—zero timers or disk writes when idle. Also saves on ⌘S, scene switch, and app quit.")
@@ -231,6 +277,27 @@ public struct SettingsSheetView: View {
         #if os(macOS)
         .frame(minWidth: 440, minHeight: 520)
         #endif
+    }
+
+    private func defaultBgChip(hex: String, label: String) -> some View {
+        let isSelected = viewModel.defaultCanvasBackgroundHex.lowercased() == hex.lowercased()
+        let displayHex = viewModel.effectiveDarkMode ? ColorParser.darkModeHex(hex) : hex
+        return Button {
+            viewModel.defaultCanvasBackgroundHex = hex
+        } label: {
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(Color(studioHex: displayHex))
+                .frame(width: 22, height: 22)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(
+                            isSelected ? StudioPalette.accentColor : Color.primary.opacity(0.22),
+                            lineWidth: isSelected ? 2.2 : 1
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        .help("Default new scene background: \(label)")
     }
 
     private var sseStatusColor: Color {
