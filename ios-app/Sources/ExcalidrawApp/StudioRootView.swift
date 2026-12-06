@@ -381,6 +381,7 @@ public struct StudioRootView: View {
                 sceneStore: sceneStore,
                 gridMode: viewModel.gridMode,
                 hiddenElementIDs: viewModel.inlineTextSession?.textElementID.map { [$0] } ?? [],
+                isInlineTextEditing: viewModel.inlineTextSession != nil,
                 applePencilOnlyDrawing: viewModel.applePencilOnlyDrawing,
                 onViewportSizeChanged: { size in
                     viewModel.viewportSize = size
@@ -550,6 +551,7 @@ public struct StudioRootView: View {
                 sceneStore: sceneStore,
                 onUndo: { sceneStore.undo() },
                 onRedo: { sceneStore.redo() },
+                onDeleteSelection: { sceneStore.deleteElements(ids: sceneStore.selectedElementIDs) },
                 onZoomIn: { viewModel.zoomIn() },
                 onZoomOut: { viewModel.zoomOut() },
                 onZoomReset: { viewModel.resetZoom() },
@@ -581,6 +583,17 @@ public struct StudioRootView: View {
                 Text("• \(sceneStore.document.activeElements.count) elements")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+                if sceneStore.activeTool == .line || sceneStore.activeTool == .arrow {
+                    Text("• Click for multi-point · Double-click / ↵ to finish")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                } else if sceneStore.selectedElements.count == 1,
+                          let sel = sceneStore.selectedElements.first,
+                          (sel.type == .line || sel.type == .arrow) {
+                    Text("• Drag + midpoints to curve · ⌫ Delete")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)

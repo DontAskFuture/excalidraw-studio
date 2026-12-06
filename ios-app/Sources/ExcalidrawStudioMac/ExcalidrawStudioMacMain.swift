@@ -86,33 +86,7 @@ struct ExcalidrawStudioMacMain: App {
                 }
             }
 
-            CommandGroup(replacing: .undoRedo) {
-                Button("Undo") {
-                    viewModel.sceneStore.undo()
-                }
-                .keyboardShortcut("z", modifiers: .command)
-                .disabled(!viewModel.sceneStore.canUndo)
-
-                Button("Redo") {
-                    viewModel.sceneStore.redo()
-                }
-                .keyboardShortcut("z", modifiers: [.command, .shift])
-                .disabled(!viewModel.sceneStore.canRedo)
-            }
-
-            CommandGroup(after: .pasteboard) {
-                Button("Duplicate Selection") {
-                    _ = viewModel.sceneStore.duplicateSelectedElements()
-                }
-                .keyboardShortcut("d", modifiers: .command)
-                .disabled(viewModel.sceneStore.selectedElementIDs.isEmpty)
-
-                Button("Delete Selection") {
-                    viewModel.sceneStore.deleteElements(ids: viewModel.sceneStore.selectedElementIDs)
-                }
-                .keyboardShortcut(.delete, modifiers: .command)
-                .disabled(viewModel.sceneStore.selectedElementIDs.isEmpty)
-            }
+            StudioEditCommands(sceneStore: viewModel.sceneStore)
 
             CommandMenu("Tools") {
                 toolMenuButton("Select (1 / V)", tool: .select, key: "1")

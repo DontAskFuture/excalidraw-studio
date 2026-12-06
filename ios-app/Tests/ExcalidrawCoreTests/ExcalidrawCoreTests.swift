@@ -911,4 +911,72 @@ struct ExcalidrawCoreTests {
         #expect(abs((store.document.element(withID: "box-0")?.x ?? 0) - 60.0) < 1e-6)
         #expect(abs((store.document.element(withID: "box-0")?.y ?? 0) - 40.0) < 1e-6)
     }
+
+    @MainActor
+    @Test("Multi-point line creation, straight-to-curve conversion, curve hit-testing, and point removal")
+    func multiPointLineCurveConversionAndControlPointEditing() throws {
+        let store = SceneStore()
+        let straightLine = ExcalidrawElement.makeLine(
+            id: "line-1",
+            x: 0,
+            y: 100,
+            points: [[0, 0], [200, 0]],
+            roundness: nil
+        )
+        store.addElement(straightLine, select: true)
+        #expect(!ElementGeometry.isCurvedLinear(straightLine))
+
+        // 1. Converting a 2-point straight line to `.curved` inserts a visible curved midpoint bend automatically.
+        store.setLinearStyle(ids: ["line-1"], style: .curved)
+        let curved = try #require(store.document.element(withID: "line-1"))
+        #expect(ElementGeometry.isCurvedLinear(curved))
+        #expect(curved.roundness == .proportional)
+        #expect(curved.packedPoints?.count == 3)
+
+        let curvedPts = ElementGeometry.linearScenePoints(of: curved)
+        #expect(curvedPts.count == 3)
+        // Curved arch bows away from y = 100, so hit-testing hits the arch apex and misses the old chord midpoint.
+        #expect(abs(curvedPts[1].y - 100.0) >= 20.0)
+        #expect(ElementGeometry.hitTest(point: curvedPts[1], element: curved, tolerance: 6.0))
+        #expect(!ElementGeometry.hitTest(point: CGPoint(x: 100, y: 100), element: curved, tolerance: 4.0))
+
+        // Segment midpoints sit on the Catmull-Rom curve (2 segments for 3 control points).
+        let mids = ElementGeometry.linearSegmentMidpoints(of: curved)
+        #expect(mids.count == 2)
+        for m in mids {
+            #expect(ElementGeometry.hitTest(point: m, element: curved, tolerance: 6.0))
+        }
+
+        // 2. Insert a 4th control point along segment 1.
+        let insertedIdx = store.insertLinearControlPoint(
+            id: "line-1",
+            afterSegmentIndex: 1,
+            at: CGPoint(x: 160, y: 145)
+        )
+        #expect(insertedIdx == 2)
+        #expect(store.document.element(withID: "line-1")?.packedPoints?.count == 4)
+
+        // 3. Switch to `.sharp` -> keeps all 4 points as crisp angular polyline.
+        store.setLinearStyle(ids: ["line-1"], style: .sharp)
+        let sharp = try #require(store.document.element(withID: "line-1"))
+        #expect(sharp.packedPoints?.count == 4)
+        #expect(sharp.roundness == nil)
+        #expect(!ElementGeometry.isCurvedLinear(sharp))
+
+        // 4. Remove interior bend points down to 2, refusing to remove below 2 points.
+        #expect(store.removeLinearControlPoint(id: "line-1", at: 1))
+        #expect(store.document.element(withID: "line-1")?.packedPoints?.count == 3)
+        #expect(store.removeLinearControlPoint(id: "line-1", at: 1))
+        #expect(store.document.element(withID: "line-1")?.packedPoints?.count == 2)
+        #expect(!store.removeLinearControlPoint(id: "line-1", at: 0))
+
+        // 5. Undo restores the 3-point state, and `.straight` flattens back to endpoints cleanly.
+        store.undo()
+        #expect(store.document.element(withID: "line-1")?.packedPoints?.count == 3)
+        store.setLinearStyle(ids: ["line-1"], style: .straight)
+        let flattened = try #require(store.document.element(withID: "line-1"))
+        #expect(flattened.packedPoints?.count == 2)
+        #expect(flattened.roundness == nil)
+        #expect(abs(Double(ElementGeometry.linearScenePoints(of: flattened).last?.x ?? 0) - 200.0) < 1e-4)
+    }
 }

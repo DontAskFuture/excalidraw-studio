@@ -102,13 +102,202 @@ public enum ResizeHandle: String, CaseIterable, Equatable, Hashable, Sendable {
     case left
 }
 
+/// Curve/corner rendering style for linear elements (`.line` and `.arrow`).
+public enum LinearEdgeStyle: String, CaseIterable, Equatable, Sendable {
+    /// 2-point straight segment with no curve (`roundness = nil`).
+    case straight
+    /// Multi-point polyline with crisp angular corners (`roundness = nil`).
+    case sharp
+    /// Smooth Catmull-Rom curve passing through 3+ control points (`roundness = .proportional`).
+    case curved
+}
+
 // MARK: - Element Geometry & Hit Testing
 
 public enum ElementGeometry {
+    /// Returns true when `element` is a multi-point `.line` or `.arrow` rendered as a smooth curve.
+    public static func isCurvedLinear(_ element: ExcalidrawElement) -> Bool {
+        (element.type == .line || element.type == .arrow)
+            && element.roundness != nil
+            && element.elbowed != true
+            && (element.packedPoints?.count ?? 0) >= 3
+    }
+
+    /// Evaluates a Catmull-Rom spline through `points` (identical to `RoughGenerator`'s curved line math).
+    public static func catmullRomSpline(_ points: [CGPoint], subdivisions: Int = 8) -> [CGPoint] {
+        guard points.count >= 3 else { return points }
+        let steps = max(subdivisions, 2)
+        var result: [CGPoint] = []
+        result.reserveCapacity((points.count - 1) * steps + 1)
+        let n = points.count
+        for i in 0..<(n - 1) {
+            let p0 = points[max(i - 1, 0)]
+            let p1 = points[i]
+            let p2 = points[i + 1]
+            let p3 = points[min(i + 2, n - 1)]
+            for s in 0..<steps {
+                let t = Double(s) / Double(steps)
+                let t2 = t * t
+                let t3 = t2 * t
+                let x = 0.5 * (
+                    (2.0 * Double(p1.x)) +
+                    (-Double(p0.x) + Double(p2.x)) * t +
+                    (2.0 * Double(p0.x) - 5.0 * Double(p1.x) + 4.0 * Double(p2.x) - Double(p3.x)) * t2 +
+                    (-Double(p0.x) + 3.0 * Double(p1.x) - 3.0 * Double(p2.x) + Double(p3.x)) * t3
+                )
+                let y = 0.5 * (
+                    (2.0 * Double(p1.y)) +
+                    (-Double(p0.y) + Double(p2.y)) * t +
+                    (2.0 * Double(p0.y) - 5.0 * Double(p1.y) + 4.0 * Double(p2.y) - Double(p3.y)) * t2 +
+                    (-Double(p0.y) + 3.0 * Double(p1.y) - 3.0 * Double(p2.y) + Double(p3.y)) * t3
+                )
+                result.append(CGPoint(x: x, y: y))
+            }
+        }
+        if let last = points.last {
+            result.append(last)
+        }
+        return result
+    }
+
+    /// Returns unrotated scene-space control points for a `.line` or `.arrow` element.
+    public static func unrotatedLinearPoints(of element: ExcalidrawElement) -> [CGPoint] {
+        if let packed = element.packedPoints, !packed.isEmpty {
+            return packed.map { CGPoint(x: element.x + $0.x, y: element.y + $0.y) }
+        }
+        return [
+            CGPoint(x: element.x, y: element.y),
+            CGPoint(x: element.x + element.width, y: element.y + element.height)
+        ]
+    }
+
+    /// Returns final scene-space control points (accounting for `element.angle`) for a `.line` or `.arrow`.
+    public static func linearScenePoints(of element: ExcalidrawElement) -> [CGPoint] {
+        let basePts = unrotatedLinearPoints(of: element)
+        guard abs(element.angle) > 1e-6 else { return basePts }
+        let box = boundingBox(of: element)
+        let center = CGPoint(x: box.midX, y: box.midY)
+        return basePts.map { rotate($0, around: center, by: element.angle) }
+    }
+
+    /// Returns the rendered scene-space path points for a `.line` or `.arrow` (curved spline or straight segments).
+    public static func linearPathPoints(of element: ExcalidrawElement, subdivisions: Int = 8) -> [CGPoint] {
+        let basePts = unrotatedLinearPoints(of: element)
+        let sampled = isCurvedLinear(element)
+            ? catmullRomSpline(basePts, subdivisions: subdivisions)
+            : basePts
+        guard abs(element.angle) > 1e-6 else { return sampled }
+        let box = boundingBox(of: element)
+        let center = CGPoint(x: box.midX, y: box.midY)
+        return sampled.map { rotate($0, around: center, by: element.angle) }
+    }
+
+    /// Returns the `count - 1` segment midpoint handle positions in scene space.
+    /// For curved lines (`roundness != nil`), each midpoint sits exactly on the Catmull-Rom curve (`t = 0.5`).
+    public static func linearSegmentMidpoints(of element: ExcalidrawElement) -> [CGPoint] {
+        let pts = unrotatedLinearPoints(of: element)
+        guard pts.count >= 2 else { return [] }
+        let curved = isCurvedLinear(element)
+        let n = pts.count
+        var mids: [CGPoint] = []
+        mids.reserveCapacity(n - 1)
+        for i in 0..<(n - 1) {
+            if curved {
+                let p0 = pts[max(i - 1, 0)]
+                let p1 = pts[i]
+                let p2 = pts[i + 1]
+                let p3 = pts[min(i + 2, n - 1)]
+                let mx = (-Double(p0.x) + 9.0 * Double(p1.x) + 9.0 * Double(p2.x) - Double(p3.x)) / 16.0
+                let my = (-Double(p0.y) + 9.0 * Double(p1.y) + 9.0 * Double(p2.y) - Double(p3.y)) / 16.0
+                mids.append(CGPoint(x: mx, y: my))
+            } else {
+                mids.append(CGPoint(
+                    x: (pts[i].x + pts[i + 1].x) * 0.5,
+                    y: (pts[i].y + pts[i + 1].y) * 0.5
+                ))
+            }
+        }
+        guard abs(element.angle) > 1e-6 else { return mids }
+        let box = boundingBox(of: element)
+        let center = CGPoint(x: box.midX, y: box.midY)
+        return mids.map { rotate($0, around: center, by: element.angle) }
+    }
+
+    /// Computes the arc-length midpoint along a linear element's rendered path (accurate for both straight and curved lines).
+    public static func linearArcMidpoint(of element: ExcalidrawElement) -> CGPoint {
+        let pts = linearPathPoints(of: element, subdivisions: 8)
+        guard pts.count >= 2 else {
+            let box = boundingBox(of: element)
+            return CGPoint(x: box.midX, y: box.midY)
+        }
+        var totalLen: CGFloat = 0
+        var segLens: [CGFloat] = []
+        segLens.reserveCapacity(pts.count - 1)
+        for i in 0..<(pts.count - 1) {
+            let d = hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
+            segLens.append(d)
+            totalLen += d
+        }
+        guard totalLen > 1e-4 else { return pts[0] }
+        let target = totalLen * 0.5
+        var accum: CGFloat = 0
+        for i in 0..<segLens.count {
+            let len = segLens[i]
+            if accum + len >= target && len > 1e-6 {
+                let t = (target - accum) / len
+                return CGPoint(
+                    x: pts[i].x + (pts[i + 1].x - pts[i].x) * t,
+                    y: pts[i].y + (pts[i + 1].y - pts[i].y) * t
+                )
+            }
+            accum += len
+        }
+        return pts[pts.count / 2]
+    }
+
+    /// Normalizes absolute scene-space points into Excalidraw's canonical `(origin, packedPoints, width, height)`
+    /// representation where `packedPoints[0] == (0, 0)`.
+    public static func normalizedLinearPoints(
+        _ absolutePoints: [CGPoint]
+    ) -> (origin: CGPoint, packed: ContiguousArray<SIMD2<Double>>, width: Double, height: Double) {
+        guard let first = absolutePoints.first else {
+            return (.zero, ContiguousArray([SIMD2<Double>(0, 0), SIMD2<Double>(1, 0)]), 1.0, 0.0)
+        }
+        var packed = ContiguousArray<SIMD2<Double>>()
+        packed.reserveCapacity(absolutePoints.count)
+        var minX = 0.0, maxX = 0.0
+        var minY = 0.0, maxY = 0.0
+        for pt in absolutePoints {
+            let rx = Double(pt.x - first.x)
+            let ry = Double(pt.y - first.y)
+            packed.append(SIMD2<Double>(rx, ry))
+            minX = min(minX, rx); maxX = max(maxX, rx)
+            minY = min(minY, ry); maxY = max(maxY, ry)
+        }
+        return (first, packed, maxX - minX, maxY - minY)
+    }
+
     /// Returns the unrotated axis-aligned bounding box of `element` in scene coordinates,
-    /// matching `rust-server/src/diagram.rs`'s `element_bbox`.
+    /// matching `rust-server/src/diagram.rs`'s `element_bbox` and enclosing curved spline overshoots.
     public static func boundingBox(of element: ExcalidrawElement) -> CGRect {
         if let points = element.packedPoints, !points.isEmpty {
+            if isCurvedLinear(element) {
+                let raw = points.map { CGPoint(x: element.x + $0.x, y: element.y + $0.y) }
+                let sampled = catmullRomSpline(raw, subdivisions: 8)
+                var minX = Double.infinity
+                var minY = Double.infinity
+                var maxX = -Double.infinity
+                var maxY = -Double.infinity
+                for pt in sampled {
+                    minX = min(minX, Double(pt.x))
+                    minY = min(minY, Double(pt.y))
+                    maxX = max(maxX, Double(pt.x))
+                    maxY = max(maxY, Double(pt.y))
+                }
+                if minX.isFinite {
+                    return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+                }
+            }
             var minX = Double.infinity
             var minY = Double.infinity
             var maxX = -Double.infinity
@@ -351,6 +540,21 @@ public enum ElementGeometry {
                 if packed.count == 1 {
                     let p0 = CGPoint(x: element.x + packed[0].x, y: element.y + packed[0].y)
                     return hypot(Double(localPoint.x - p0.x), Double(localPoint.y - p0.y)) <= threshold
+                }
+                if isCurvedLinear(element) {
+                    let raw = packed.map { CGPoint(x: element.x + $0.x, y: element.y + $0.y) }
+                    let curvePts = catmullRomSpline(raw, subdivisions: 8)
+                    for i in 0..<(curvePts.count - 1) {
+                        if distanceToSegment(point: localPoint, start: curvePts[i], end: curvePts[i + 1]) <= threshold {
+                            return true
+                        }
+                    }
+                    if element.type == .line && isFilled && curvePts.count >= 3 {
+                        if pointInPolygon(localPoint, polygon: curvePts) {
+                            return true
+                        }
+                    }
+                    return false
                 }
                 for i in 0..<(packed.count - 1) {
                     let a = CGPoint(x: element.x + packed[i].x, y: element.y + packed[i].y)

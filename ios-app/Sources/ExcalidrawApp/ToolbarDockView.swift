@@ -6,6 +6,7 @@ public struct ToolbarDockView: View {
     @ObservedObject public var sceneStore: SceneStore
     public var onUndo: () -> Void
     public var onRedo: () -> Void
+    public var onDeleteSelection: (() -> Void)?
     public var onZoomIn: () -> Void
     public var onZoomOut: () -> Void
     public var onZoomReset: () -> Void
@@ -15,6 +16,7 @@ public struct ToolbarDockView: View {
         sceneStore: SceneStore,
         onUndo: @escaping () -> Void,
         onRedo: @escaping () -> Void,
+        onDeleteSelection: (() -> Void)? = nil,
         onZoomIn: @escaping () -> Void,
         onZoomOut: @escaping () -> Void,
         onZoomReset: @escaping () -> Void,
@@ -23,6 +25,7 @@ public struct ToolbarDockView: View {
         self.sceneStore = sceneStore
         self.onUndo = onUndo
         self.onRedo = onRedo
+        self.onDeleteSelection = onDeleteSelection
         self.onZoomIn = onZoomIn
         self.onZoomOut = onZoomOut
         self.onZoomReset = onZoomReset
@@ -74,6 +77,29 @@ public struct ToolbarDockView: View {
                 .disabled(!sceneStore.canRedo)
                 .help("Redo")
                 .accessibilityLabel("Redo")
+
+                let hasSelection = !sceneStore.selectedElementIDs.isEmpty
+                Button {
+                    if let onDeleteSelection {
+                        onDeleteSelection()
+                    } else {
+                        sceneStore.deleteElements(ids: sceneStore.selectedElementIDs)
+                    }
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 14, weight: hasSelection ? .semibold : .medium))
+                        .foregroundStyle(hasSelection ? StudioPalette.dangerRed : Color.secondary.opacity(0.4))
+                        .frame(width: 32, height: 32)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(hasSelection ? StudioPalette.dangerRed.opacity(0.12) : Color.clear)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(!hasSelection)
+                .help("Delete Selection (⌫)")
+                .accessibilityLabel("Delete Selection")
 
                 dividerBar
 

@@ -148,6 +148,18 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             if hoverCursorRadius != oldValue { requestRedraw() }
         }
     }
+    /// Optional focused vertex handle index when a single `.line` or `.arrow` is selected.
+    public var focusedLinearPointIndex: Int? {
+        didSet {
+            if focusedLinearPointIndex != oldValue { requestRedraw() }
+        }
+    }
+    /// True while drawing a multi-point `.line` / `.arrow` so committed anchor points render as crisp dots.
+    public var showDraftLinearHandles: Bool = false {
+        didSet {
+            if showDraftLinearHandles != oldValue { requestRedraw() }
+        }
+    }
 
     // MARK: - Cache & Render Loop Telemetry (useful for profiling & unit tests)
 
@@ -936,10 +948,17 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             } else {
                 let mesh = Tessellator.tessellate(element: draft)
                 encodeTransientMesh(mesh, uniforms: &uniforms, encoder: encoder)
+                if showDraftLinearHandles && (draft.type == .line || draft.type == .arrow) {
+                    let handleMesh = Tessellator.tessellateLinearDraftHandles(
+                        element: draft,
+                        zoom: Float(camera.zoom)
+                    )
+                    encodeTransientMesh(handleMesh, uniforms: &uniforms, encoder: encoder)
+                }
             }
         }
 
-        // 4. Selection bounding box, 8 resize handles, rotation knob, and drag marquee.
+        // 4. Selection bounding box, 8 resize handles, rotation knob, linear point handles, and drag marquee.
         if !selectedIDs.isEmpty || marqueeRect != nil {
             let selectionSourceElements: [ExcalidrawElement]
             if transientOverrides.isEmpty {
@@ -953,7 +972,8 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
                     elements: selectionSourceElements,
                     selectedIDs: selectedIDs,
                     zoom: Float(camera.zoom),
-                    marqueeRect: nil
+                    marqueeRect: nil,
+                    focusedLinearPointIndex: focusedLinearPointIndex
                 )
                 encodeTransientMesh(selectionMesh, uniforms: &dragUniforms, encoder: encoder)
                 if let marqueeRect {
@@ -970,7 +990,8 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
                     elements: selectionSourceElements,
                     selectedIDs: selectedIDs,
                     zoom: Float(camera.zoom),
-                    marqueeRect: marqueeRect
+                    marqueeRect: marqueeRect,
+                    focusedLinearPointIndex: focusedLinearPointIndex
                 )
                 encodeTransientMesh(selectionMesh, uniforms: &uniforms, encoder: encoder)
             }

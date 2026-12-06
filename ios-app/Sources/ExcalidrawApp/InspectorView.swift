@@ -68,111 +68,199 @@ public struct InspectorView: View {
         }
     }
 
+    private var selectedLinearElements: [ExcalidrawElement] {
+        sceneStore.selectedElements.filter { $0.type == .line || $0.type == .arrow }
+    }
+
+    private var hasLinearContext: Bool {
+        sceneStore.activeTool == .line || sceneStore.activeTool == .arrow || !selectedLinearElements.isEmpty
+    }
+
+    private var currentLinearEdgeStyle: LinearEdgeStyle {
+        if let linear = selectedLinearElements.first {
+            let count = linear.packedPoints?.count ?? 2
+            if ElementGeometry.isCurvedLinear(linear) {
+                return .curved
+            }
+            return count > 2 ? .sharp : .straight
+        }
+        return sceneStore.activeLinearCurved ? .curved : .straight
+    }
+
     public var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 14) {
-                // Header
-                HStack {
-                    Text(primarySelection != nil ? "Selection Style" : "Tool Style")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if !sceneStore.selectedElementIDs.isEmpty {
-                        Text("\(sceneStore.selectedElementIDs.count) selected")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(StudioPalette.accentColor)
-                    }
-                }
-
-                // Stroke color
-                sectionLabel("Stroke")
-                swatchGrid(
-                    swatches: StudioPalette.strokeSwatches,
-                    selectedHex: currentStrokeColor
-                ) { hex in
-                    sceneStore.updateStyleOfSelectedElements(strokeColor: hex)
-                    onStyleChanged()
-                }
-
-                // Background color
-                sectionLabel("Background")
-                swatchGrid(
-                    swatches: StudioPalette.backgroundSwatches,
-                    selectedHex: currentBackgroundColor
-                ) { hex in
-                    sceneStore.updateStyleOfSelectedElements(backgroundColor: hex)
-                    onStyleChanged()
-                }
-
-                // Fill Style
-                sectionLabel("Fill")
-                HStack(spacing: 6) {
-                    fillStyleChip(label: "Solid", value: FillStyle.solid.rawValue, symbol: "square.fill")
-                    fillStyleChip(label: "Hachure", value: FillStyle.hachure.rawValue, symbol: "line.3.horizontal")
-                    fillStyleChip(label: "Cross", value: FillStyle.crossHatch.rawValue, symbol: "squareshape.split.2x2")
-                }
-
-                // Stroke Width
-                sectionLabel("Stroke Width")
-                HStack(spacing: 6) {
-                    strokeWidthChip(label: "Thin", width: 1.0)
-                    strokeWidthChip(label: "Bold", width: 2.0)
-                    strokeWidthChip(label: "Extra", width: 4.0)
-                }
-
-                // Stroke Style
-                sectionLabel("Stroke Style")
-                HStack(spacing: 6) {
-                    strokeStyleChip(label: "Solid", value: StrokeStyle.solid.rawValue, dash: [])
-                    strokeStyleChip(label: "Dashed", value: StrokeStyle.dashed.rawValue, dash: [5, 3])
-                    strokeStyleChip(label: "Dotted", value: StrokeStyle.dotted.rawValue, dash: [2, 3])
-                }
-
-                // Sloppiness / Roughness
-                sectionLabel("Sloppiness")
-                HStack(spacing: 6) {
-                    roughnessChip(label: "Architect", value: 0.0)
-                    roughnessChip(label: "Artist", value: 1.0)
-                    roughnessChip(label: "Cartoon", value: 2.0)
-                }
-
-                // Font Size (contextual for text / shapes with bound labels)
-                if hasTextSelection {
-                    sectionLabel("Font Size")
-                    HStack(spacing: 6) {
-                        fontSizeChip(label: "S", size: 16)
-                        fontSizeChip(label: "M", size: 20)
-                        fontSizeChip(label: "L", size: 28)
-                        fontSizeChip(label: "XL", size: 36)
-                    }
-                }
-
-                // Opacity
-                VStack(alignment: .leading, spacing: 4) {
+        VStack(spacing: 0) {
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 14) {
+                    // Header
                     HStack {
-                        sectionLabel("Opacity")
-                        Spacer()
-                        Text("\(Int(currentOpacity.rounded()))%")
-                            .font(.system(size: 11, design: .monospaced))
+                        Text(primarySelection != nil ? "Selection Style" : "Tool Style")
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(.secondary)
+                        Spacer()
+                        if !sceneStore.selectedElementIDs.isEmpty {
+                            Text("\(sceneStore.selectedElementIDs.count) selected")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(StudioPalette.accentColor)
+                        }
                     }
-                    Slider(
-                        value: Binding(
-                            get: { currentOpacity },
-                            set: { newVal in
-                                sceneStore.updateStyleOfSelectedElements(opacity: newVal.rounded())
-                                onStyleChanged()
-                            }
-                        ),
-                        in: 10...100,
-                        step: 5
-                    )
-                    .tint(StudioPalette.accentColor)
-                }
 
-                // Actions when elements are selected
-                if !sceneStore.selectedElementIDs.isEmpty {
-                    Divider()
+                    // Line / Curve Controls (shown whenever Line/Arrow tool or a Line/Arrow element is selected)
+                    if hasLinearContext {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                sectionLabel("Line Type")
+                                Spacer()
+                                if selectedLinearElements.count == 1, let linear = selectedLinearElements.first {
+                                    let count = linear.packedPoints?.count ?? 2
+                                    Text("\(count) pts")
+                                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            HStack(spacing: 6) {
+                                linearStyleChip(label: "Straight", style: .straight)
+                                linearStyleChip(label: "Sharp", style: .sharp)
+                                linearStyleChip(label: "Curved", style: .curved)
+                            }
+                            if selectedLinearElements.count == 1, let linear = selectedLinearElements.first {
+                                Button {
+                                    let preferCurved = linear.roundness != nil || sceneStore.activeLinearCurved
+                                    _ = sceneStore.addLinearBendPoint(id: linear.id, curved: preferCurved)
+                                    onStyleChanged()
+                                } label: {
+                                    Label("Add Bend Point", systemImage: "plus.circle")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(StudioPalette.accentColor)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 5)
+                                        .background(StudioPalette.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 7))
+                                }
+                                .buttonStyle(.plain)
+
+                                Text("Drag midpoints to bend · Double-click point to remove")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+
+                    // Stroke color
+                    sectionLabel("Stroke")
+                    swatchGrid(
+                        swatches: StudioPalette.strokeSwatches,
+                        selectedHex: currentStrokeColor
+                    ) { hex in
+                        sceneStore.updateStyleOfSelectedElements(strokeColor: hex)
+                        onStyleChanged()
+                    }
+
+                    // Background color
+                    sectionLabel("Background")
+                    swatchGrid(
+                        swatches: StudioPalette.backgroundSwatches,
+                        selectedHex: currentBackgroundColor
+                    ) { hex in
+                        sceneStore.updateStyleOfSelectedElements(backgroundColor: hex)
+                        onStyleChanged()
+                    }
+
+                    // Fill Style
+                    sectionLabel("Fill")
+                    HStack(spacing: 6) {
+                        fillStyleChip(label: "Solid", value: FillStyle.solid.rawValue, symbol: "square.fill")
+                        fillStyleChip(label: "Hachure", value: FillStyle.hachure.rawValue, symbol: "line.3.horizontal")
+                        fillStyleChip(label: "Cross", value: FillStyle.crossHatch.rawValue, symbol: "squareshape.split.2x2")
+                    }
+
+                    // Stroke Width
+                    sectionLabel("Stroke Width")
+                    HStack(spacing: 6) {
+                        strokeWidthChip(label: "Thin", width: 1.0)
+                        strokeWidthChip(label: "Bold", width: 2.0)
+                        strokeWidthChip(label: "Extra", width: 4.0)
+                    }
+
+                    // Stroke Style
+                    sectionLabel("Stroke Style")
+                    HStack(spacing: 6) {
+                        strokeStyleChip(label: "Solid", value: StrokeStyle.solid.rawValue, dash: [])
+                        strokeStyleChip(label: "Dashed", value: StrokeStyle.dashed.rawValue, dash: [5, 3])
+                        strokeStyleChip(label: "Dotted", value: StrokeStyle.dotted.rawValue, dash: [2, 3])
+                    }
+
+                    // Sloppiness / Roughness
+                    sectionLabel("Sloppiness")
+                    HStack(spacing: 6) {
+                        roughnessChip(label: "Architect", value: 0.0)
+                        roughnessChip(label: "Artist", value: 1.0)
+                        roughnessChip(label: "Cartoon", value: 2.0)
+                    }
+
+                    // Font Size (contextual for text / shapes with bound labels)
+                    if hasTextSelection {
+                        sectionLabel("Font Size")
+                        HStack(spacing: 6) {
+                            fontSizeChip(label: "S", size: 16)
+                            fontSizeChip(label: "M", size: 20)
+                            fontSizeChip(label: "L", size: 28)
+                            fontSizeChip(label: "XL", size: 36)
+                        }
+                    }
+
+                    // Opacity
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            sectionLabel("Opacity")
+                            Spacer()
+                            Text("\(Int(currentOpacity.rounded()))%")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { currentOpacity },
+                                set: { newVal in
+                                    sceneStore.updateStyleOfSelectedElements(opacity: newVal.rounded())
+                                    onStyleChanged()
+                                }
+                            ),
+                            in: 10...100,
+                            step: 5
+                        )
+                        .tint(StudioPalette.accentColor)
+                    }
+
+                    if sceneStore.selectedElementIDs.isEmpty {
+                        Divider()
+                        if let onPasteClipboard {
+                            Button {
+                                onPasteClipboard()
+                            } label: {
+                                Label("Paste from Clipboard", systemImage: "doc.on.clipboard")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 7)
+                                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        sectionLabel("Canvas Background")
+                        HStack(spacing: 6) {
+                            canvasBackgroundChip(hex: "#ffffff", label: "White")
+                            canvasBackgroundChip(hex: "#f8f9fa", label: "Light")
+                            canvasBackgroundChip(hex: "#fff9db", label: "Warm")
+                            canvasBackgroundChip(hex: "#121212", label: "Dark")
+                        }
+                    }
+                }
+                .padding(12)
+            }
+
+            // Pinned non-scrolling selection action bar so Delete / Duplicate / Copy stay visible without scrolling.
+            if !sceneStore.selectedElementIDs.isEmpty {
+                Divider()
+                VStack(spacing: 8) {
                     if onCopySelection != nil || onPasteClipboard != nil {
                         HStack(spacing: 8) {
                             if let onCopySelection {
@@ -219,47 +307,54 @@ public struct InspectorView: View {
                             onStyleChanged()
                         } label: {
                             Label("Delete", systemImage: "trash")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(StudioPalette.dangerRed)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 7)
-                                .background(StudioPalette.dangerRed.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                                .background(StudioPalette.dangerRed.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                         }
                         .buttonStyle(.plain)
-                    }
-                } else {
-                    Divider()
-                    if let onPasteClipboard {
-                        Button {
-                            onPasteClipboard()
-                        } label: {
-                            Label("Paste from Clipboard", systemImage: "doc.on.clipboard")
-                                .font(.system(size: 12, weight: .medium))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 7)
-                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    sectionLabel("Canvas Background")
-                    HStack(spacing: 6) {
-                        canvasBackgroundChip(hex: "#ffffff", label: "White")
-                        canvasBackgroundChip(hex: "#f8f9fa", label: "Light")
-                        canvasBackgroundChip(hex: "#fff9db", label: "Warm")
-                        canvasBackgroundChip(hex: "#121212", label: "Dark")
+                        .help("Delete Selection (⌫)")
                     }
                 }
+                .padding(10)
             }
-            .padding(12)
         }
         .frame(width: 224)
-        .frame(maxHeight: 520)
+        .frame(maxHeight: 560)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(0.12), radius: 12, x: 0, y: 4)
+    }
+
+    private func linearStyleChip(label: String, style: LinearEdgeStyle) -> some View {
+        let isSelected = currentLinearEdgeStyle == style
+        return Button {
+            sceneStore.setLinearStyle(ids: sceneStore.selectedElementIDs, style: style)
+            onStyleChanged()
+        } label: {
+            VStack(spacing: 3) {
+                LinearEdgePreviewShape(style: style)
+                    .stroke(
+                        isSelected ? Color.white : Color.primary,
+                        style: SwiftUI.StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)
+                    )
+                    .frame(width: 24, height: 12)
+                Text(label)
+                    .font(.system(size: 10, weight: .medium))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .foregroundStyle(isSelected ? Color.white : Color.primary)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isSelected ? StudioPalette.accentColor : Color.primary.opacity(0.06))
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private func sectionLabel(_ title: String) -> some View {
@@ -448,6 +543,30 @@ private struct LinePreviewShape: Shape {
         var path = Path()
         path.move(to: CGPoint(x: rect.minX, y: rect.midY))
         path.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
+        return path
+    }
+}
+
+private struct LinearEdgePreviewShape: Shape {
+    let style: LinearEdgeStyle
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        switch style {
+        case .straight:
+            path.move(to: CGPoint(x: rect.minX + 1, y: rect.maxY - 2))
+            path.addLine(to: CGPoint(x: rect.maxX - 1, y: rect.minY + 2))
+        case .sharp:
+            path.move(to: CGPoint(x: rect.minX + 1, y: rect.maxY - 2))
+            path.addLine(to: CGPoint(x: rect.midX, y: rect.minY + 2))
+            path.addLine(to: CGPoint(x: rect.maxX - 1, y: rect.maxY - 2))
+        case .curved:
+            path.move(to: CGPoint(x: rect.minX + 1, y: rect.maxY - 2))
+            path.addQuadCurve(
+                to: CGPoint(x: rect.maxX - 1, y: rect.maxY - 2),
+                control: CGPoint(x: rect.midX, y: rect.minY - 3)
+            )
+        }
         return path
     }
 }

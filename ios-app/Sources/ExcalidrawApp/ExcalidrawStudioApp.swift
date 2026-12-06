@@ -1,6 +1,50 @@
 import ExcalidrawCore
 import SwiftUI
 
+/// Reactive menu commands observing `SceneStore` directly so Undo, Redo, Duplicate, and Delete
+/// always reflect the live selection and history state in real time.
+public struct StudioEditCommands: Commands {
+    @ObservedObject public var sceneStore: SceneStore
+
+    public init(sceneStore: SceneStore) {
+        self.sceneStore = sceneStore
+    }
+
+    public var body: some Commands {
+        CommandGroup(replacing: .undoRedo) {
+            Button("Undo") {
+                sceneStore.undo()
+            }
+            .keyboardShortcut("z", modifiers: .command)
+            .disabled(!sceneStore.canUndo)
+
+            Button("Redo") {
+                sceneStore.redo()
+            }
+            .keyboardShortcut("z", modifiers: [.command, .shift])
+            .disabled(!sceneStore.canRedo)
+        }
+
+        CommandGroup(after: .pasteboard) {
+            Button("Duplicate Selection") {
+                _ = sceneStore.duplicateSelectedElements()
+            }
+            .keyboardShortcut("d", modifiers: .command)
+            .disabled(sceneStore.selectedElementIDs.isEmpty)
+
+            Button("Delete Selection") {
+                sceneStore.deleteElements(ids: sceneStore.selectedElementIDs)
+            }
+            #if os(macOS)
+            .keyboardShortcut(.delete, modifiers: .command)
+            #else
+            .keyboardShortcut(.delete, modifiers: [])
+            #endif
+            .disabled(sceneStore.selectedElementIDs.isEmpty)
+        }
+    }
+}
+
 #if EXCALIDRAW_APP_ENTRY
 @main
 #endif
@@ -24,33 +68,7 @@ public struct ExcalidrawStudioApp: App {
                 .disabled(viewModel.selectedSceneSlug == nil)
             }
 
-            CommandGroup(replacing: .undoRedo) {
-                Button("Undo") {
-                    viewModel.sceneStore.undo()
-                }
-                .keyboardShortcut("z", modifiers: .command)
-                .disabled(!viewModel.sceneStore.canUndo)
-
-                Button("Redo") {
-                    viewModel.sceneStore.redo()
-                }
-                .keyboardShortcut("z", modifiers: [.command, .shift])
-                .disabled(!viewModel.sceneStore.canRedo)
-            }
-
-            CommandGroup(after: .pasteboard) {
-                Button("Duplicate Selection") {
-                    _ = viewModel.sceneStore.duplicateSelectedElements()
-                }
-                .keyboardShortcut("d", modifiers: .command)
-                .disabled(viewModel.sceneStore.selectedElementIDs.isEmpty)
-
-                Button("Delete Selection") {
-                    viewModel.sceneStore.deleteElements(ids: viewModel.sceneStore.selectedElementIDs)
-                }
-                .keyboardShortcut(.delete, modifiers: [])
-                .disabled(viewModel.sceneStore.selectedElementIDs.isEmpty)
-            }
+            StudioEditCommands(sceneStore: viewModel.sceneStore)
 
             CommandMenu("Canvas") {
                 Button("Zoom In") {

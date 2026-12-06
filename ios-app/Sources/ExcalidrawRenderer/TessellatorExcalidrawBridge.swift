@@ -100,46 +100,63 @@ public extension Tessellator {
     }
 
     /// Tessellates the selection bounding box, 8 resize handles, rotation handle, multi-selection
-    /// per-element outlines, and optional drag marquee rectangle.
+    /// per-element outlines, linear vertex/midpoint bend handles, and optional drag marquee rectangle.
     static func tessellateSelection(
         elements: [ExcalidrawElement],
         selectedIDs: Set<String>,
         zoom: Float,
         marqueeRect: CGRect? = nil,
+        focusedLinearPointIndex: Int? = nil,
         accentColor: SIMD4<Float> = SIMD4<Float>(0.412, 0.396, 0.859, 1.0)
     ) -> TessellatedMesh {
         var mesh = TessellatedMesh()
         let selected = elements.filter { !$0.isDeleted && selectedIDs.contains($0.id) }
 
         if !selected.isEmpty {
-            var unionBounds: CGRect?
             let safeZoom = max(zoom, 0.05)
 
-            // Draw faint per-element outlines when multiple elements are selected.
-            if selected.count > 1 {
-                let subtleAccent = SIMD4<Float>(accentColor.x, accentColor.y, accentColor.z, 0.45)
-                let thinWidth = 1.0 / safeZoom
+            // Single selected line or arrow: render Excalidraw-native circular vertex handles
+            // + draggable segment midpoint bend handles so any straight line bends smoothly into a curve.
+            if selected.count == 1,
+               let single = selected.first,
+               (single.type == .line || single.type == .arrow) {
+                mesh.append(
+                    tessellateLinearSelection(
+                        element: single,
+                        zoom: safeZoom,
+                        focusedPointIndex: focusedLinearPointIndex,
+                        accentColor: accentColor
+                    )
+                )
+            } else {
+                var unionBounds: CGRect?
+
+                // Draw faint per-element outlines when multiple elements are selected.
+                if selected.count > 1 {
+                    let subtleAccent = SIMD4<Float>(accentColor.x, accentColor.y, accentColor.z, 0.45)
+                    let thinWidth = 1.0 / safeZoom
+                    for el in selected {
+                        let box = ElementGeometry.rotatedBoundingBox(of: el)
+                        let corners: [SIMD2<Float>] = [
+                            SIMD2<Float>(Float(box.minX), Float(box.minY)),
+                            SIMD2<Float>(Float(box.maxX), Float(box.minY)),
+                            SIMD2<Float>(Float(box.maxX), Float(box.maxY)),
+                            SIMD2<Float>(Float(box.minX), Float(box.maxY)),
+                        ]
+                        mesh.strokeVertices.append(
+                            contentsOf: tessellatePolyline(corners, width: thinWidth, color: subtleAccent, closed: true)
+                        )
+                    }
+                }
+
                 for el in selected {
                     let box = ElementGeometry.rotatedBoundingBox(of: el)
-                    let corners: [SIMD2<Float>] = [
-                        SIMD2<Float>(Float(box.minX), Float(box.minY)),
-                        SIMD2<Float>(Float(box.maxX), Float(box.minY)),
-                        SIMD2<Float>(Float(box.maxX), Float(box.maxY)),
-                        SIMD2<Float>(Float(box.minX), Float(box.maxY)),
-                    ]
-                    mesh.strokeVertices.append(
-                        contentsOf: tessellatePolyline(corners, width: thinWidth, color: subtleAccent, closed: true)
-                    )
+                    unionBounds = unionBounds.map { $0.union(box) } ?? box
                 }
-            }
 
-            for el in selected {
-                let box = ElementGeometry.rotatedBoundingBox(of: el)
-                unionBounds = unionBounds.map { $0.union(box) } ?? box
-            }
-
-            if let bounds = unionBounds {
-                mesh.append(tessellateSelectionBox(bounds: bounds, zoom: safeZoom, accentColor: accentColor))
+                if let bounds = unionBounds {
+                    mesh.append(tessellateSelectionBox(bounds: bounds, zoom: safeZoom, accentColor: accentColor))
+                }
             }
         }
 
@@ -148,6 +165,99 @@ public extension Tessellator {
         }
 
         return mesh
+    }
+
+    /// Tessellates interactive vertex control handles and segment midpoint `+` bend handles for a `.line` or `.arrow`.
+    static func tessellateLinearSelection(
+        element: ExcalidrawElement,
+        zoom: Float,
+        focusedPointIndex: Int? = nil,
+        accentColor: SIMD4<Float> = SIMD4<Float>(0.412, 0.396, 0.859, 1.0),
+        handleFillColor: SIMD4<Float> = SIMD4<Float>(1.0, 1.0, 1.0, 1.0)
+    ) -> TessellatedMesh {
+        let safeZoom = max(zoom, 0.05)
+        let vertexPts = ElementGeometry.linearScenePoints(of: element)
+        guard vertexPts.count >= 2 else { return TessellatedMesh() }
+
+        let midPts = ElementGeometry.linearSegmentMidpoints(of: element)
+        var strokes: [CanvasVertex] = []
+
+        // Subtle control-polygon cage when editing a multi-point curved line so control points stay easy to orient.
+        if ElementGeometry.isCurvedLinear(element) {
+            let cagePts = vertexPts.map { SIMD2<Float>(Float($0.x), Float($0.y)) }
+            let cageColor = SIMD4<Float>(accentColor.x, accentColor.y, accentColor.z, 0.28)
+            strokes.append(contentsOf: tessellatePolyline(cagePts, width: 1.0 / safeZoom, color: cageColor, closed: false))
+        }
+
+        // Segment midpoint `+` bend handles (grab & drag to insert a bend point / convert straight line to curve).
+        let midOuterR = 5.0 / safeZoom
+        let midInnerR = max(midOuterR - 1.35 / safeZoom, midOuterR * 0.62)
+        let midStrokeColor = SIMD4<Float>(accentColor.x, accentColor.y, accentColor.z, 0.78)
+        let midFillColor = SIMD4<Float>(handleFillColor.x, handleFillColor.y, handleFillColor.z, 0.92)
+        let plusHalf = 2.2 / safeZoom
+        let plusStrokeW = 1.25 / safeZoom
+
+        for m in midPts {
+            let c = SIMD2<Float>(Float(m.x), Float(m.y))
+            strokes.append(contentsOf: tessellateRoundDisc(center: c, radius: midOuterR, color: midStrokeColor, segments: 14))
+            strokes.append(contentsOf: tessellateRoundDisc(center: c, radius: midInnerR, color: midFillColor, segments: 14))
+            strokes.append(contentsOf: tessellatePolyline(
+                [SIMD2(c.x - plusHalf, c.y), SIMD2(c.x + plusHalf, c.y)],
+                width: plusStrokeW,
+                color: midStrokeColor,
+                closed: false
+            ))
+            strokes.append(contentsOf: tessellatePolyline(
+                [SIMD2(c.x, c.y - plusHalf), SIMD2(c.x, c.y + plusHalf)],
+                width: plusStrokeW,
+                color: midStrokeColor,
+                closed: false
+            ))
+        }
+
+        // Primary vertex handles (endpoints + interior bend points).
+        let vertOuterR = 6.0 / safeZoom
+        let vertInnerR = max(vertOuterR - 1.75 / safeZoom, vertOuterR * 0.62)
+        let focusedHaloR = 8.5 / safeZoom
+        let focusedHaloColor = SIMD4<Float>(accentColor.x, accentColor.y, accentColor.z, 0.25)
+
+        for (idx, pt) in vertexPts.enumerated() {
+            let c = SIMD2<Float>(Float(pt.x), Float(pt.y))
+            if focusedPointIndex == idx {
+                strokes.append(contentsOf: tessellateRoundDisc(center: c, radius: focusedHaloR, color: focusedHaloColor, segments: 16))
+                strokes.append(contentsOf: tessellateRoundDisc(center: c, radius: vertOuterR, color: accentColor, segments: 16))
+                strokes.append(contentsOf: tessellateRoundDisc(center: c, radius: vertInnerR * 0.55, color: handleFillColor, segments: 12))
+            } else {
+                strokes.append(contentsOf: tessellateRoundDisc(center: c, radius: vertOuterR, color: accentColor, segments: 16))
+                strokes.append(contentsOf: tessellateRoundDisc(center: c, radius: vertInnerR, color: handleFillColor, segments: 16))
+            }
+        }
+
+        return TessellatedMesh(strokeVertices: strokes)
+    }
+
+    /// Tessellates anchor dots for an in-progress multi-point `.line` / `.arrow` draft so clicked points are clearly visible.
+    static func tessellateLinearDraftHandles(
+        element: ExcalidrawElement,
+        zoom: Float,
+        accentColor: SIMD4<Float> = SIMD4<Float>(0.412, 0.396, 0.859, 1.0)
+    ) -> TessellatedMesh {
+        let safeZoom = max(zoom, 0.05)
+        let pts = ElementGeometry.linearScenePoints(of: element)
+        guard pts.count >= 2 else { return TessellatedMesh() }
+
+        let outerR = 4.75 / safeZoom
+        let innerR = max(outerR - 1.5 / safeZoom, outerR * 0.6)
+        let fill = SIMD4<Float>(1.0, 1.0, 1.0, 1.0)
+        var strokes: [CanvasVertex] = []
+        // Highlight all committed points (all except the live trailing hover endpoint).
+        let committedCount = max(pts.count - 1, 1)
+        for i in 0..<committedCount {
+            let c = SIMD2<Float>(Float(pts[i].x), Float(pts[i].y))
+            strokes.append(contentsOf: tessellateRoundDisc(center: c, radius: outerR, color: accentColor, segments: 14))
+            strokes.append(contentsOf: tessellateRoundDisc(center: c, radius: innerR, color: fill, segments: 14))
+        }
+        return TessellatedMesh(strokeVertices: strokes)
     }
 
     // MARK: - Shared Text Layout Resolution (Metal & CoreGraphics/SVG)
@@ -304,36 +414,9 @@ public extension Tessellator {
         )
     }
 
-    /// Computes the midpoint along an arrow/line polyline's arc length.
+    /// Computes the midpoint along an arrow/line's rendered path (straight or curved spline).
     static func polylineMidpoint(of element: ExcalidrawElement) -> CGPoint {
-        guard let packed = element.packedPoints, packed.count >= 2 else {
-            let box = ElementGeometry.boundingBox(of: element)
-            return CGPoint(x: box.midX, y: box.midY)
-        }
-        let pts: [CGPoint] = packed.map { CGPoint(x: element.x + $0.x, y: element.y + $0.y) }
-        var totalLen: CGFloat = 0
-        var segLens: [CGFloat] = []
-        segLens.reserveCapacity(pts.count - 1)
-        for i in 0..<(pts.count - 1) {
-            let d = hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
-            segLens.append(d)
-            totalLen += d
-        }
-        guard totalLen > 1e-4 else { return pts[0] }
-        let target = totalLen * 0.5
-        var accum: CGFloat = 0
-        for i in 0..<segLens.count {
-            let len = segLens[i]
-            if accum + len >= target && len > 1e-6 {
-                let t = (target - accum) / len
-                return CGPoint(
-                    x: pts[i].x + (pts[i + 1].x - pts[i].x) * t,
-                    y: pts[i].y + (pts[i + 1].y - pts[i].y) * t
-                )
-            }
-            accum += len
-        }
-        return pts[pts.count / 2]
+        ElementGeometry.linearArcMidpoint(of: element)
     }
 
     private static func measureText(

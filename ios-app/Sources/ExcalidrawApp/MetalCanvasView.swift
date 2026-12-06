@@ -28,9 +28,26 @@ final class CanvasInteractionController {
             draggedIDs: Set<String>,
             partialArrowIDs: Set<String>
         )
+        case draggingLinearPoint(
+            elementID: String,
+            pointIndex: Int,
+            originalElement: ExcalidrawElement,
+            initialPoints: [CGPoint],
+            currentPoints: [CGPoint],
+            insertedNewPoint: Bool,
+            roundnessOverride: Roundness??,
+            startBindingOverride: ElementBinding??,
+            endBindingOverride: ElementBinding??
+        )
         case resizing(elementID: String, handle: SelectionHandleKind, initialBounds: CGRect, currentBounds: CGRect)
         case rotating(elementID: String, center: CGPoint, startPointerAngle: Double, initialElementAngle: Double, currentAngle: Double)
         case creatingShape(tool: ToolType, startScenePoint: CGPoint, startBindingID: String?)
+        case creatingMultiPointLinear(
+            tool: ToolType,
+            points: [CGPoint],
+            hoverPoint: CGPoint,
+            startBindingID: String?
+        )
         case marquee(startScenePoint: CGPoint)
         case erasing
         case drawingFreehand(points: [FreehandPoint])
@@ -38,6 +55,7 @@ final class CanvasInteractionController {
 
     unowned let sceneStore: SceneStore
     weak var renderer: MetalCanvasRenderer?
+    var isInlineTextEditing: Bool = false
     var onRequestTextEdit: ((CGPoint, ExcalidrawElement?) -> Void)?
     var onPencilDoubleTap: (() -> Void)?
     var onCopySelection: (() -> Void)?
@@ -55,6 +73,12 @@ final class CanvasInteractionController {
     private var activeDragElementIDs: Set<String> = []
     private var activeDragOffset: SIMD2<Float> = .zero
     private var transientOverrides: [String: ExcalidrawElement] = [:]
+    private var focusedLinearPointIndex: Int?
+
+    var isCreatingMultiPointLinear: Bool {
+        if case .creatingMultiPointLinear = mode { return true }
+        return false
+    }
 
     /// High-frequency camera updated directly on the Metal renderer during pan/zoom without
     /// triggering 120Hz SwiftUI view-tree re-evaluations.
@@ -71,6 +95,16 @@ final class CanvasInteractionController {
 
     func syncRendererState(gridMode: CanvasGridMode, hiddenElementIDs: Set<String> = []) {
         self.hiddenElementIDs = hiddenElementIDs
+        if case .creatingMultiPointLinear(let tool, _, _, _) = mode, sceneStore.activeTool != tool {
+            finishMultiPointLinear(commitTrailingPoint: nil, switchToSelect: false)
+        }
+        if sceneStore.selectedElementIDs.count != 1 {
+            focusedLinearPointIndex = nil
+        } else if let idx = focusedLinearPointIndex,
+                  let single = sceneStore.selectedElements.first,
+                  ((single.type != .line && single.type != .arrow) || idx >= (single.packedPoints?.count ?? 0)) {
+            focusedLinearPointIndex = nil
+        }
         if sceneStore.camera != lastSyncedStoreCamera {
             cameraFlushWorkItem?.cancel()
             liveCamera = sceneStore.camera
@@ -80,6 +114,8 @@ final class CanvasInteractionController {
         renderer?.activeDragElementIDs = activeDragElementIDs
         renderer?.activeDragOffset = activeDragOffset
         renderer?.transientOverrides = transientOverrides
+        renderer?.focusedLinearPointIndex = focusedLinearPointIndex
+        renderer?.showDraftLinearHandles = isCreatingMultiPointLinear
         renderer?.updateScene(
             document: sceneStore.document,
             camera: liveCamera,
@@ -92,9 +128,18 @@ final class CanvasInteractionController {
         )
     }
 
+    func syncSelectionToRenderer() {
+        focusedLinearPointIndex = nil
+        pushTransientStateToRenderer()
+    }
+
     private var isPointerGestureActive: Bool {
-        if case .idle = mode { return false }
-        return true
+        switch mode {
+        case .idle, .creatingMultiPointLinear:
+            return false
+        default:
+            return true
+        }
     }
 
     func panLive(screenDelta: CGSize) {
@@ -145,15 +190,128 @@ final class CanvasInteractionController {
         let scenePoint = camera.screenToScene(viewPoint)
         let tolerance = max(8.0 / max(camera.zoom, 0.2), 6.0)
 
+        // While actively building a multi-point line/arrow, each click appends a new control vertex
+        // (or closes a polygon if clicking near the starting vertex of a `.line`).
+        if case .creatingMultiPointLinear(let tool, var points, _, let startBindingID) = mode {
+            if sceneStore.activeTool == tool {
+                let closeRadius = 12.0 / max(camera.zoom, 0.2)
+                if tool == .line,
+                   points.count >= 3,
+                   let first = points.first,
+                   hypot(Double(scenePoint.x - first.x), Double(scenePoint.y - first.y)) <= closeRadius {
+                    points.append(first)
+                    mode = .creatingMultiPointLinear(
+                        tool: tool,
+                        points: points,
+                        hoverPoint: first,
+                        startBindingID: startBindingID
+                    )
+                    finishMultiPointLinear(commitTrailingPoint: nil)
+                    return
+                }
+                if let last = points.last,
+                   hypot(Double(scenePoint.x - last.x), Double(scenePoint.y - last.y)) >= 2.0 {
+                    points.append(scenePoint)
+                }
+                mode = .creatingMultiPointLinear(
+                    tool: tool,
+                    points: points,
+                    hoverPoint: scenePoint,
+                    startBindingID: startBindingID
+                )
+                draftElement = makeMultiPointLinearDraft(
+                    tool: tool,
+                    points: points,
+                    hoverPoint: scenePoint,
+                    startBindingID: startBindingID,
+                    endBindingID: resolveEndBindingID(tool: tool, at: scenePoint, excluding: startBindingID, tolerance: tolerance)
+                )
+                pushTransientStateToRenderer()
+                return
+            } else {
+                finishMultiPointLinear(commitTrailingPoint: nil, switchToSelect: false)
+            }
+        }
+
         switch sceneStore.activeTool {
         case .hand:
+            focusedLinearPointIndex = nil
             mode = .panning(lastViewPoint: viewPoint)
 
         case .select:
-            // 1. Check resize & rotation handles on active single selection first.
+            // 1. Check linear vertex & midpoint bend handles when a single `.line` or `.arrow` is selected.
             if sceneStore.selectedElementIDs.count == 1,
                let selected = sceneStore.selectedElements.first,
+               (selected.type == .line || selected.type == .arrow) {
+                if let vertexIdx = hitTestLinearVertex(at: scenePoint, for: selected, zoom: Float(camera.zoom)) {
+                    let pts = ElementGeometry.linearScenePoints(of: selected)
+                    focusedLinearPointIndex = vertexIdx
+                    transientOverrides = [:]
+                    mode = .draggingLinearPoint(
+                        elementID: selected.id,
+                        pointIndex: vertexIdx,
+                        originalElement: selected,
+                        initialPoints: pts,
+                        currentPoints: pts,
+                        insertedNewPoint: false,
+                        roundnessOverride: nil,
+                        startBindingOverride: nil,
+                        endBindingOverride: nil
+                    )
+                } else if let segIdx = hitTestLinearMidpoint(at: scenePoint, for: selected, zoom: Float(camera.zoom)) {
+                    var pts = ElementGeometry.linearScenePoints(of: selected)
+                    let wasTwoPoint = pts.count == 2
+                    let insertIdx = segIdx + 1
+                    pts.insert(scenePoint, at: insertIdx)
+                    let roundnessOverride: Roundness?? = wasTwoPoint ? .some(.proportional) : nil
+                    focusedLinearPointIndex = insertIdx
+                    transientOverrides = computeLinearPointOverrides(
+                        original: selected,
+                        points: pts,
+                        roundnessOverride: roundnessOverride,
+                        startBindingOverride: nil,
+                        endBindingOverride: nil
+                    )
+                    mode = .draggingLinearPoint(
+                        elementID: selected.id,
+                        pointIndex: insertIdx,
+                        originalElement: selected,
+                        initialPoints: ElementGeometry.linearScenePoints(of: selected),
+                        currentPoints: pts,
+                        insertedNewPoint: true,
+                        roundnessOverride: roundnessOverride,
+                        startBindingOverride: nil,
+                        endBindingOverride: nil
+                    )
+                } else if let hit = sceneStore.hitTest(at: scenePoint, tolerance: tolerance) {
+                    focusedLinearPointIndex = nil
+                    if additiveSelection {
+                        sceneStore.selectElement(id: hit.id, additive: true)
+                    } else if !sceneStore.selectedElementIDs.contains(hit.id) {
+                        sceneStore.selectElement(id: hit.id, additive: false)
+                    }
+                    let (draggedIDs, partialArrowIDs) = collectDragParticipants(for: sceneStore.selectedElementIDs)
+                    activeDragElementIDs = draggedIDs
+                    activeDragOffset = .zero
+                    transientOverrides = [:]
+                    mode = .draggingSelection(
+                        startScenePoint: scenePoint,
+                        currentDelta: .zero,
+                        draggedIDs: draggedIDs,
+                        partialArrowIDs: partialArrowIDs
+                    )
+                } else {
+                    focusedLinearPointIndex = nil
+                    if !additiveSelection && !sceneStore.selectedElementIDs.isEmpty {
+                        sceneStore.clearSelection()
+                    }
+                    marqueeRect = CGRect(origin: scenePoint, size: .zero)
+                    mode = .marquee(startScenePoint: scenePoint)
+                }
+            } else if sceneStore.selectedElementIDs.count == 1,
+               let selected = sceneStore.selectedElements.first,
                let hitHandle = hitTestHandle(at: scenePoint, for: selected, zoom: Float(camera.zoom)) {
+                focusedLinearPointIndex = nil
                 let box = ElementGeometry.boundingBox(of: selected)
                 if hitHandle == .rotation {
                     let center = CGPoint(x: box.midX, y: box.midY)
@@ -174,6 +332,7 @@ final class CanvasInteractionController {
                     )
                 }
             } else if let hit = sceneStore.hitTest(at: scenePoint, tolerance: tolerance) {
+                focusedLinearPointIndex = nil
                 // 2. Check element hit test (O(1) spatial hash grid).
                 if additiveSelection {
                     sceneStore.selectElement(id: hit.id, additive: true)
@@ -191,6 +350,7 @@ final class CanvasInteractionController {
                     partialArrowIDs: partialArrowIDs
                 )
             } else {
+                focusedLinearPointIndex = nil
                 if !additiveSelection && !sceneStore.selectedElementIDs.isEmpty {
                     sceneStore.clearSelection()
                 }
@@ -199,6 +359,7 @@ final class CanvasInteractionController {
             }
 
         case .rectangle, .diamond, .ellipse, .arrow, .line:
+            focusedLinearPointIndex = nil
             if !sceneStore.selectedElementIDs.isEmpty {
                 sceneStore.clearSelection()
             }
@@ -295,6 +456,76 @@ final class CanvasInteractionController {
                 currentDelta: delta,
                 draggedIDs: draggedIDs,
                 partialArrowIDs: partialArrowIDs
+            )
+
+        case .draggingLinearPoint(
+            let elementID,
+            let pointIndex,
+            let originalElement,
+            let initialPoints,
+            var currentPoints,
+            let insertedNewPoint,
+            let roundnessOverride,
+            var startBindingOverride,
+            var endBindingOverride
+        ):
+            guard pointIndex >= 0 && pointIndex < currentPoints.count else { break }
+            var adjustedPoint = scenePoint
+            if originalElement.type == .arrow && (pointIndex == 0 || pointIndex == currentPoints.count - 1) {
+                let isStart = (pointIndex == 0)
+                let oppositeBindingID = isStart ? originalElement.endBinding?.elementId : originalElement.startBinding?.elementId
+                let candidate = sceneStore.hitTest(at: scenePoint, tolerance: tolerance)
+                if let candidate, isBindableShape(candidate), candidate.id != oppositeBindingID {
+                    let adjacent = isStart ? currentPoints[1] : currentPoints[currentPoints.count - 2]
+                    adjustedPoint = ElementGeometry.anchorPoint(for: candidate, toward: adjacent, gap: 6.0)
+                    let binding = ElementBinding(elementId: candidate.id, focus: 0, gap: 6)
+                    if isStart {
+                        startBindingOverride = .some(binding)
+                    } else {
+                        endBindingOverride = .some(binding)
+                    }
+                } else {
+                    if isStart {
+                        startBindingOverride = .some(nil)
+                    } else {
+                        endBindingOverride = .some(nil)
+                    }
+                }
+            }
+            currentPoints[pointIndex] = adjustedPoint
+            transientOverrides = computeLinearPointOverrides(
+                original: originalElement,
+                points: currentPoints,
+                roundnessOverride: roundnessOverride,
+                startBindingOverride: startBindingOverride,
+                endBindingOverride: endBindingOverride
+            )
+            mode = .draggingLinearPoint(
+                elementID: elementID,
+                pointIndex: pointIndex,
+                originalElement: originalElement,
+                initialPoints: initialPoints,
+                currentPoints: currentPoints,
+                insertedNewPoint: insertedNewPoint,
+                roundnessOverride: roundnessOverride,
+                startBindingOverride: startBindingOverride,
+                endBindingOverride: endBindingOverride
+            )
+
+        case .creatingMultiPointLinear(let tool, let points, _, let startBindingID):
+            let endBindingID = resolveEndBindingID(tool: tool, at: scenePoint, excluding: startBindingID, tolerance: tolerance)
+            draftElement = makeMultiPointLinearDraft(
+                tool: tool,
+                points: points,
+                hoverPoint: scenePoint,
+                startBindingID: startBindingID,
+                endBindingID: endBindingID
+            )
+            mode = .creatingMultiPointLinear(
+                tool: tool,
+                points: points,
+                hoverPoint: scenePoint,
+                startBindingID: startBindingID
             )
 
         case .resizing(let elementID, let handle, let initialBounds, _):
@@ -398,6 +629,32 @@ final class CanvasInteractionController {
                 )
             }
 
+        case .draggingLinearPoint(
+            let elementID,
+            let pointIndex,
+            _,
+            let initialPoints,
+            let currentPoints,
+            let insertedNewPoint,
+            let roundnessOverride,
+            let startBindingOverride,
+            let endBindingOverride
+        ):
+            transientOverrides = [:]
+            let moved = insertedNewPoint || currentPoints != initialPoints
+            if moved {
+                sceneStore.setLinearPoints(
+                    id: elementID,
+                    absolutePoints: currentPoints,
+                    roundness: roundnessOverride,
+                    elbowed: insertedNewPoint ? false : nil,
+                    startBinding: startBindingOverride,
+                    endBinding: endBindingOverride,
+                    recordHistory: true
+                )
+            }
+            focusedLinearPointIndex = pointIndex
+
         case .resizing(let elementID, _, let initialBounds, let currentBounds):
             transientOverrides = [:]
             if currentBounds != initialBounds {
@@ -419,6 +676,25 @@ final class CanvasInteractionController {
             let dist = hypot(Double(scenePoint.x - startScenePoint.x), Double(scenePoint.y - startScenePoint.y))
             if dist >= 3.0, let finalDraft = draftElement {
                 commitCreatedShape(finalDraft, startBindingID: startBindingID, endBindingID: finalDraft.endBinding?.elementId)
+                draftElement = nil
+            } else if tool == .line || tool == .arrow {
+                // Quick click starts multi-point line/arrow creation (click to add bends, double-click or Enter/Esc to finish).
+                mode = .creatingMultiPointLinear(
+                    tool: tool,
+                    points: [startScenePoint],
+                    hoverPoint: startScenePoint,
+                    startBindingID: startBindingID
+                )
+                draftElement = makeMultiPointLinearDraft(
+                    tool: tool,
+                    points: [startScenePoint],
+                    hoverPoint: startScenePoint,
+                    startBindingID: startBindingID,
+                    endBindingID: nil
+                )
+                pushTransientStateToRenderer()
+                renderer?.setInteractiveRendering(false)
+                return
             } else if (tool == .rectangle || tool == .diamond || tool == .ellipse)
                         && sceneStore.hitTest(at: startScenePoint, tolerance: 8.0) == nil {
                 // Quick tap on empty canvas creates a neatly sized default shape centered on tap.
@@ -432,8 +708,16 @@ final class CanvasInteractionController {
                 ) {
                     commitCreatedShape(quick, startBindingID: nil, endBindingID: nil)
                 }
+                draftElement = nil
+            } else {
+                draftElement = nil
             }
-            draftElement = nil
+
+        case .creatingMultiPointLinear:
+            // Stay in multi-point mode between clicks; only double-click / Enter / Esc / close-loop finishes.
+            pushTransientStateToRenderer()
+            renderer?.setInteractiveRendering(false)
+            return
 
         case .marquee:
             marqueeRect = nil
@@ -482,11 +766,120 @@ final class CanvasInteractionController {
     }
 
     func handleDoubleTap(viewPoint: CGPoint) {
+        if isCreatingMultiPointLinear {
+            finishMultiPointLinear(commitTrailingPoint: nil)
+            return
+        }
         flushCameraToStoreImmediately()
         let scenePoint = liveCamera.screenToScene(viewPoint)
+
+        // Double-clicking an interior control vertex on a multi-point line/arrow removes that bend point.
+        if sceneStore.selectedElementIDs.count == 1,
+           let selected = sceneStore.selectedElements.first,
+           (selected.type == .line || selected.type == .arrow),
+           let idx = hitTestLinearVertex(at: scenePoint, for: selected, zoom: Float(liveCamera.zoom)),
+           let count = selected.packedPoints?.count,
+           count > 2,
+           idx > 0 && idx < count - 1 {
+            if sceneStore.removeLinearControlPoint(id: selected.id, at: idx) {
+                focusedLinearPointIndex = nil
+                pushTransientStateToRenderer()
+                return
+            }
+        }
+
         let tolerance = max(10.0 / max(liveCamera.zoom, 0.2), 6.0)
         let hit = sceneStore.hitTest(at: scenePoint, tolerance: tolerance)
         onRequestTextEdit?(scenePoint, hit)
+    }
+
+    /// Commits an in-progress multi-point line/arrow if it has at least 2 distinct points (or cancels otherwise).
+    func finishMultiPointLinear(commitTrailingPoint: CGPoint? = nil, switchToSelect: Bool = true) {
+        guard case .creatingMultiPointLinear(let tool, var points, let hoverPoint, let startBindingID) = mode else {
+            return
+        }
+        if let trailing = commitTrailingPoint {
+            if let last = points.last, hypot(Double(trailing.x - last.x), Double(trailing.y - last.y)) >= 2.0 {
+                points.append(trailing)
+            }
+        } else if points.count == 1,
+                  hypot(Double(hoverPoint.x - points[0].x), Double(hoverPoint.y - points[0].y)) >= 3.0 {
+            points.append(hoverPoint)
+        }
+
+        mode = .idle
+        draftElement = nil
+
+        if points.count >= 2 {
+            let tolerance = max(8.0 / max(liveCamera.zoom, 0.2), 6.0)
+            let endBindingID = resolveEndBindingID(tool: tool, at: points[points.count - 1], excluding: startBindingID, tolerance: tolerance)
+            if let finalEl = makeMultiPointLinearElement(
+                tool: tool,
+                points: points,
+                startBindingID: startBindingID,
+                endBindingID: endBindingID
+            ) {
+                commitCreatedShape(finalEl, startBindingID: startBindingID, endBindingID: endBindingID, switchToSelect: switchToSelect)
+            }
+        }
+        pushTransientStateToRenderer()
+        renderer?.setInteractiveRendering(false)
+    }
+
+    /// Deletes the focused interior linear bend point (if a bend vertex on a 3+ point line is focused),
+    /// undoes the last clicked vertex during multi-point creation, or deletes all selected elements.
+    /// Returns `true` if a delete action was performed.
+    @discardableResult
+    func handleDeleteKey() -> Bool {
+        if case .creatingMultiPointLinear(let tool, var points, let hoverPoint, let startBindingID) = mode {
+            if points.count > 1 {
+                points.removeLast()
+                mode = .creatingMultiPointLinear(
+                    tool: tool,
+                    points: points,
+                    hoverPoint: hoverPoint,
+                    startBindingID: startBindingID
+                )
+                draftElement = makeMultiPointLinearDraft(
+                    tool: tool,
+                    points: points,
+                    hoverPoint: hoverPoint,
+                    startBindingID: startBindingID,
+                    endBindingID: nil
+                )
+            } else {
+                mode = .idle
+                draftElement = nil
+            }
+            pushTransientStateToRenderer()
+            return true
+        }
+
+        // If the user explicitly clicked an interior bend vertex on a 3+ point line/arrow, Delete removes that bend vertex.
+        if sceneStore.selectedElementIDs.count == 1,
+           let single = sceneStore.selectedElements.first,
+           (single.type == .line || single.type == .arrow),
+           let focusedIdx = focusedLinearPointIndex,
+           let count = single.packedPoints?.count,
+           count > 2,
+           focusedIdx > 0 && focusedIdx < count - 1 {
+            if sceneStore.removeLinearControlPoint(id: single.id, at: focusedIdx) {
+                focusedLinearPointIndex = nil
+                pushTransientStateToRenderer()
+                return true
+            }
+        }
+
+        guard !sceneStore.selectedElementIDs.isEmpty else {
+            return false
+        }
+        focusedLinearPointIndex = nil
+        activeDragElementIDs = []
+        activeDragOffset = .zero
+        transientOverrides = [:]
+        sceneStore.deleteElements(ids: sceneStore.selectedElementIDs)
+        pushTransientStateToRenderer()
+        return true
     }
 
     func handleHover(viewPoint: CGPoint?) {
@@ -498,6 +891,26 @@ final class CanvasInteractionController {
         let scenePt = liveCamera.screenToScene(viewPoint)
         lastHoverScenePoint = scenePt
         renderer?.hoverCursorScenePoint = scenePt
+
+        if case .creatingMultiPointLinear(let tool, let points, _, let startBindingID) = mode {
+            let tolerance = max(8.0 / max(liveCamera.zoom, 0.2), 6.0)
+            let endBindingID = resolveEndBindingID(tool: tool, at: scenePt, excluding: startBindingID, tolerance: tolerance)
+            mode = .creatingMultiPointLinear(
+                tool: tool,
+                points: points,
+                hoverPoint: scenePt,
+                startBindingID: startBindingID
+            )
+            draftElement = makeMultiPointLinearDraft(
+                tool: tool,
+                points: points,
+                hoverPoint: scenePt,
+                startBindingID: startBindingID,
+                endBindingID: endBindingID
+            )
+            pushTransientStateToRenderer()
+        }
+
         switch sceneStore.activeTool {
         case .eraser:
             renderer?.hoverCursorRadius = 11.0
@@ -545,6 +958,8 @@ final class CanvasInteractionController {
         renderer?.activeDragElementIDs = activeDragElementIDs
         renderer?.activeDragOffset = activeDragOffset
         renderer?.transientOverrides = transientOverrides
+        renderer?.focusedLinearPointIndex = focusedLinearPointIndex
+        renderer?.showDraftLinearHandles = isCreatingMultiPointLinear
         renderer?.updateScene(
             document: sceneStore.document,
             camera: liveCamera,
@@ -726,7 +1141,8 @@ final class CanvasInteractionController {
     private func commitCreatedShape(
         _ element: ExcalidrawElement,
         startBindingID: String?,
-        endBindingID: String?
+        endBindingID: String?,
+        switchToSelect: Bool = true
     ) {
         sceneStore.beginInteractiveEdit()
         sceneStore.addElement(element, select: true, recordHistory: false)
@@ -753,8 +1169,178 @@ final class CanvasInteractionController {
         }
         sceneStore.endInteractiveEdit()
         // Match web Excalidraw default behavior: return to Select after drawing a shape
-        // so the user can immediately drag, resize, press Return, or double-click to label it.
-        sceneStore.activeTool = .select
+        // so the user can immediately drag, bend, resize, press Return, or Delete it.
+        if switchToSelect {
+            sceneStore.activeTool = .select
+        }
+    }
+
+    private func resolveEndBindingID(
+        tool: ToolType,
+        at scenePoint: CGPoint,
+        excluding startBindingID: String?,
+        tolerance: Double
+    ) -> String? {
+        guard tool == .arrow else { return nil }
+        let candidate = sceneStore.hitTest(at: scenePoint, tolerance: tolerance)
+        if let candidate, isBindableShape(candidate), candidate.id != startBindingID {
+            return candidate.id
+        }
+        return nil
+    }
+
+    private func makeMultiPointLinearDraft(
+        tool: ToolType,
+        points: [CGPoint],
+        hoverPoint: CGPoint,
+        startBindingID: String?,
+        endBindingID: String?
+    ) -> ExcalidrawElement? {
+        var previewPts = points
+        if let last = previewPts.last {
+            if hypot(Double(hoverPoint.x - last.x), Double(hoverPoint.y - last.y)) >= 1.0 || previewPts.count == 1 {
+                previewPts.append(hoverPoint)
+            }
+        }
+        return makeMultiPointLinearElement(
+            tool: tool,
+            points: previewPts,
+            startBindingID: startBindingID,
+            endBindingID: endBindingID
+        )
+    }
+
+    private func makeMultiPointLinearElement(
+        tool: ToolType,
+        points rawPoints: [CGPoint],
+        startBindingID: String?,
+        endBindingID: String?
+    ) -> ExcalidrawElement? {
+        guard rawPoints.count >= 2 else { return nil }
+        var pts = rawPoints
+
+        if tool == .arrow {
+            let startShape = startBindingID.flatMap { sceneStore.document.element(withID: $0) }
+            let endShape = endBindingID.flatMap { sceneStore.document.element(withID: $0) }
+            if let sShape = startShape {
+                let target = pts.count >= 3 ? pts[1] : (endShape.map { CGPoint(x: ElementGeometry.boundingBox(of: $0).midX, y: ElementGeometry.boundingBox(of: $0).midY) } ?? pts[pts.count - 1])
+                pts[0] = ElementGeometry.anchorPoint(for: sShape, toward: target, gap: 6.0)
+            }
+            if let eShape = endShape {
+                let target = pts.count >= 3 ? pts[pts.count - 2] : (startShape.map { CGPoint(x: ElementGeometry.boundingBox(of: $0).midX, y: ElementGeometry.boundingBox(of: $0).midY) } ?? pts[0])
+                pts[pts.count - 1] = ElementGeometry.anchorPoint(for: eShape, toward: target, gap: 6.0)
+            }
+        }
+
+        let norm = ElementGeometry.normalizedLinearPoints(pts)
+        let relPairs = norm.packed.map { [$0.x, $0.y] }
+        let roundness: Roundness? = sceneStore.activeLinearCurved ? .proportional : nil
+
+        if tool == .arrow {
+            return ExcalidrawElement.makeArrow(
+                x: Double(norm.origin.x),
+                y: Double(norm.origin.y),
+                points: relPairs,
+                strokeColor: sceneStore.activeStrokeColor,
+                strokeWidth: sceneStore.activeStrokeWidth,
+                strokeStyle: sceneStore.activeStrokeStyle,
+                roughness: sceneStore.activeRoughness,
+                opacity: sceneStore.activeOpacity,
+                startBinding: startBindingID.map { ElementBinding(elementId: $0, focus: 0, gap: 6) },
+                endBinding: endBindingID.map { ElementBinding(elementId: $0, focus: 0, gap: 6) },
+                elbowed: false,
+                roundness: roundness
+            )
+        } else {
+            return ExcalidrawElement.makeLine(
+                x: Double(norm.origin.x),
+                y: Double(norm.origin.y),
+                points: relPairs,
+                strokeColor: sceneStore.activeStrokeColor,
+                backgroundColor: sceneStore.activeBackgroundColor,
+                strokeWidth: sceneStore.activeStrokeWidth,
+                strokeStyle: sceneStore.activeStrokeStyle,
+                roughness: sceneStore.activeRoughness,
+                opacity: sceneStore.activeOpacity,
+                roundness: roundness
+            )
+        }
+    }
+
+    private func computeLinearPointOverrides(
+        original: ExcalidrawElement,
+        points: [CGPoint],
+        roundnessOverride: Roundness??,
+        startBindingOverride: ElementBinding??,
+        endBindingOverride: ElementBinding??
+    ) -> [String: ExcalidrawElement] {
+        guard points.count >= 2 else { return [:] }
+        var updated = original
+        let norm = ElementGeometry.normalizedLinearPoints(points)
+        updated.x = Double(norm.origin.x)
+        updated.y = Double(norm.origin.y)
+        updated.packedPoints = norm.packed
+        updated.width = max(norm.width, original.type == .arrow ? 1.0 : 0.0)
+        updated.height = norm.height
+        updated.angle = 0
+        if let roundnessOverride {
+            updated.roundness = roundnessOverride
+            updated.elbowed = false
+        }
+        if let startBindingOverride {
+            updated.startBinding = startBindingOverride
+        }
+        if let endBindingOverride {
+            updated.endBinding = endBindingOverride
+        }
+
+        var overrides: [String: ExcalidrawElement] = [updated.id: updated]
+        let mid = ElementGeometry.linearArcMidpoint(of: updated)
+        for el in sceneStore.document.activeElements where el.containerId == updated.id {
+            var label = el
+            label.x = Double(mid.x) - label.width * 0.5
+            label.y = Double(mid.y) - label.height * 0.5
+            overrides[label.id] = label
+        }
+        return overrides
+    }
+
+    private func hitTestLinearVertex(
+        at scenePoint: CGPoint,
+        for element: ExcalidrawElement,
+        zoom: Float
+    ) -> Int? {
+        let pts = ElementGeometry.linearScenePoints(of: element)
+        let hitRadius = Double(13.0 / max(zoom, 0.1))
+        var bestIdx: Int?
+        var bestDist = hitRadius
+        for (idx, pt) in pts.enumerated() {
+            let d = hypot(Double(scenePoint.x - pt.x), Double(scenePoint.y - pt.y))
+            if d <= bestDist {
+                bestDist = d
+                bestIdx = idx
+            }
+        }
+        return bestIdx
+    }
+
+    private func hitTestLinearMidpoint(
+        at scenePoint: CGPoint,
+        for element: ExcalidrawElement,
+        zoom: Float
+    ) -> Int? {
+        let mids = ElementGeometry.linearSegmentMidpoints(of: element)
+        let hitRadius = Double(12.0 / max(zoom, 0.1))
+        var bestIdx: Int?
+        var bestDist = hitRadius
+        for (idx, pt) in mids.enumerated() {
+            let d = hypot(Double(scenePoint.x - pt.x), Double(scenePoint.y - pt.y))
+            if d <= bestDist {
+                bestDist = d
+                bestIdx = idx
+            }
+        }
+        return bestIdx
     }
 
     private func makeDraftElement(
@@ -833,7 +1419,8 @@ final class CanvasInteractionController {
                 strokeWidth: sw,
                 strokeStyle: ss,
                 roughness: rough,
-                opacity: opacity
+                opacity: opacity,
+                roundness: sceneStore.activeLinearCurved ? .proportional : nil
             )
 
         case .arrow:
@@ -876,7 +1463,8 @@ final class CanvasInteractionController {
                 roughness: rough,
                 opacity: opacity,
                 startBinding: startBind,
-                endBinding: endBind
+                endBinding: endBind,
+                roundness: sceneStore.activeLinearCurved ? .proportional : nil
             )
 
         default:
@@ -1021,7 +1609,42 @@ final class InteractiveMetalUIView: MTKView, UIGestureRecognizerDelegate, UIPenc
         return tool == .select || tool == .hand || tool == .text
     }
 
+    override var canBecomeFirstResponder: Bool { true }
+
+    override var keyCommands: [UIKeyCommand]? {
+        guard interactionController?.isInlineTextEditing != true else { return nil }
+        return [
+            UIKeyCommand(input: "\u{8}", modifierFlags: [], action: #selector(handleHardwareDeleteKey)),
+            UIKeyCommand(input: UIKeyCommand.inputDelete, modifierFlags: [], action: #selector(handleHardwareDeleteKey)),
+            UIKeyCommand(input: "\r", modifierFlags: [], action: #selector(handleHardwareReturnKey)),
+            UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(handleHardwareEscapeKey)),
+        ]
+    }
+
+    @objc private func handleHardwareDeleteKey() {
+        _ = interactionController?.handleDeleteKey()
+    }
+
+    @objc private func handleHardwareReturnKey() {
+        if interactionController?.isCreatingMultiPointLinear == true {
+            interactionController?.finishMultiPointLinear(commitTrailingPoint: nil)
+        }
+    }
+
+    @objc private func handleHardwareEscapeKey() {
+        guard let controller = interactionController else { return }
+        if controller.isCreatingMultiPointLinear {
+            controller.finishMultiPointLinear(commitTrailingPoint: nil)
+        } else {
+            controller.handlePointerCancelled()
+            controller.sceneStore.clearSelection()
+            controller.sceneStore.activeTool = .select
+            controller.syncSelectionToRenderer()
+        }
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        becomeFirstResponder()
         guard let controller = interactionController else { return }
 
         // If two or more direct finger touches are down, let pinch/two-finger pan take over cleanly.
@@ -1171,6 +1794,7 @@ public struct MetalCanvasView: UIViewRepresentable {
     @ObservedObject public var sceneStore: SceneStore
     public var gridMode: CanvasGridMode
     public var hiddenElementIDs: Set<String>
+    public var isInlineTextEditing: Bool
     public var applePencilOnlyDrawing: Bool
     public var onViewportSizeChanged: (CGSize) -> Void
     public var onRequestTextEdit: (CGPoint, ExcalidrawElement?) -> Void
@@ -1184,6 +1808,7 @@ public struct MetalCanvasView: UIViewRepresentable {
         sceneStore: SceneStore,
         gridMode: CanvasGridMode = .dots,
         hiddenElementIDs: Set<String> = [],
+        isInlineTextEditing: Bool = false,
         applePencilOnlyDrawing: Bool = true,
         onViewportSizeChanged: @escaping (CGSize) -> Void = { _ in },
         onRequestTextEdit: @escaping (CGPoint, ExcalidrawElement?) -> Void = { _, _ in },
@@ -1196,6 +1821,7 @@ public struct MetalCanvasView: UIViewRepresentable {
         self.sceneStore = sceneStore
         self.gridMode = gridMode
         self.hiddenElementIDs = hiddenElementIDs
+        self.isInlineTextEditing = isInlineTextEditing
         self.applePencilOnlyDrawing = applePencilOnlyDrawing
         self.onViewportSizeChanged = onViewportSizeChanged
         self.onRequestTextEdit = onRequestTextEdit
@@ -1219,6 +1845,7 @@ public struct MetalCanvasView: UIViewRepresentable {
         view.interactionController = context.coordinator.interactionController
         view.applePencilOnlyDrawing = applePencilOnlyDrawing
         view.onViewportSizeChanged = onViewportSizeChanged
+        context.coordinator.interactionController.isInlineTextEditing = isInlineTextEditing
         context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
         context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
         context.coordinator.interactionController.onCopySelection = onCopySelection
@@ -1237,6 +1864,7 @@ public struct MetalCanvasView: UIViewRepresentable {
             interactive.applePencilOnlyDrawing = applePencilOnlyDrawing
             interactive.onViewportSizeChanged = onViewportSizeChanged
         }
+        context.coordinator.interactionController.isInlineTextEditing = isInlineTextEditing
         context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
         context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
         context.coordinator.interactionController.onCopySelection = onCopySelection
@@ -1390,21 +2018,128 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
     }
 
     @objc func delete(_ sender: Any?) {
-        guard let controller = interactionController, !controller.sceneStore.selectedElementIDs.isEmpty else { return }
-        controller.sceneStore.deleteElements(ids: controller.sceneStore.selectedElementIDs)
-        controller.renderer?.updateScene(
-            document: controller.sceneStore.document,
-            camera: controller.liveCamera,
-            selectedIDs: controller.sceneStore.selectedElementIDs,
-            spatialIndex: controller.sceneStore.spatialIndex,
-            documentRevision: controller.sceneStore.documentRevision
-        )
+        _ = interactionController?.handleDeleteKey()
+    }
+
+    override func deleteBackward(_ sender: Any?) {
+        _ = interactionController?.handleDeleteKey()
+    }
+
+    override func deleteForward(_ sender: Any?) {
+        _ = interactionController?.handleDeleteKey()
+    }
+
+    @objc private func contextDuplicate(_ sender: Any?) {
+        guard let controller = interactionController else { return }
+        _ = controller.sceneStore.duplicateSelectedElements()
+        controller.syncSelectionToRenderer()
+    }
+
+    @objc private func contextAddLinearBendPoint(_ sender: Any?) {
+        guard let controller = interactionController,
+              let linear = controller.sceneStore.selectedElements.first,
+              (linear.type == .line || linear.type == .arrow) else { return }
+        _ = controller.sceneStore.addLinearBendPoint(id: linear.id, curved: true)
+        controller.syncSelectionToRenderer()
+    }
+
+    @objc private func contextConvertToCurve(_ sender: Any?) {
+        guard let controller = interactionController else { return }
+        controller.sceneStore.setLinearStyle(ids: controller.sceneStore.selectedElementIDs, style: .curved)
+        controller.syncSelectionToRenderer()
+    }
+
+    @objc private func contextConvertToSharp(_ sender: Any?) {
+        guard let controller = interactionController else { return }
+        controller.sceneStore.setLinearStyle(ids: controller.sceneStore.selectedElementIDs, style: .sharp)
+        controller.syncSelectionToRenderer()
+    }
+
+    @objc private func contextConvertToStraight(_ sender: Any?) {
+        guard let controller = interactionController else { return }
+        controller.sceneStore.setLinearStyle(ids: controller.sceneStore.selectedElementIDs, style: .straight)
+        controller.syncSelectionToRenderer()
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let controller = interactionController else { return nil }
+        window?.makeFirstResponder(self)
+        let loc = flippedPoint(from: event)
+        let scenePt = controller.liveCamera.screenToScene(loc)
+        let tolerance = max(8.0 / max(controller.liveCamera.zoom, 0.2), 6.0)
+
+        if let hit = controller.sceneStore.hitTest(at: scenePt, tolerance: tolerance) {
+            if !controller.sceneStore.selectedElementIDs.contains(hit.id) {
+                controller.sceneStore.selectElement(id: hit.id, additive: false)
+                controller.syncSelectionToRenderer()
+            }
+        }
+
+        let menu = NSMenu(title: "Canvas")
+        if !controller.sceneStore.selectedElementIDs.isEmpty {
+            let singleSelected = controller.sceneStore.selectedElements.count == 1
+                ? controller.sceneStore.selectedElements.first
+                : nil
+
+            if let linear = singleSelected, (linear.type == .line || linear.type == .arrow) {
+                let isCurved = ElementGeometry.isCurvedLinear(linear)
+                let pointCount = linear.packedPoints?.count ?? 2
+
+                let bendItem = NSMenuItem(title: "Add Bend Point", action: #selector(contextAddLinearBendPoint(_:)), keyEquivalent: "")
+                bendItem.target = self
+                menu.addItem(bendItem)
+
+                if !isCurved {
+                    let curveItem = NSMenuItem(title: "Convert to Curve", action: #selector(contextConvertToCurve(_:)), keyEquivalent: "")
+                    curveItem.target = self
+                    menu.addItem(curveItem)
+                } else {
+                    let sharpItem = NSMenuItem(title: "Convert to Sharp Polyline", action: #selector(contextConvertToSharp(_:)), keyEquivalent: "")
+                    sharpItem.target = self
+                    menu.addItem(sharpItem)
+                }
+
+                if pointCount > 2 || isCurved {
+                    let straightItem = NSMenuItem(title: "Straighten Line", action: #selector(contextConvertToStraight(_:)), keyEquivalent: "")
+                    straightItem.target = self
+                    menu.addItem(straightItem)
+                }
+                menu.addItem(.separator())
+            }
+
+            let copyItem = NSMenuItem(title: "Copy", action: #selector(copy(_:)), keyEquivalent: "")
+            copyItem.target = self
+            menu.addItem(copyItem)
+
+            let cutItem = NSMenuItem(title: "Cut", action: #selector(cut(_:)), keyEquivalent: "")
+            cutItem.target = self
+            menu.addItem(cutItem)
+
+            let dupItem = NSMenuItem(title: "Duplicate", action: #selector(contextDuplicate(_:)), keyEquivalent: "")
+            dupItem.target = self
+            menu.addItem(dupItem)
+
+            menu.addItem(.separator())
+
+            let deleteItem = NSMenuItem(title: "Delete", action: #selector(delete(_:)), keyEquivalent: "")
+            deleteItem.target = self
+            menu.addItem(deleteItem)
+        } else {
+            let pasteItem = NSMenuItem(title: "Paste", action: #selector(paste(_:)), keyEquivalent: "")
+            pasteItem.target = self
+            menu.addItem(pasteItem)
+
+            let selectAllItem = NSMenuItem(title: "Select All", action: #selector(selectAll(_:)), keyEquivalent: "")
+            selectAllItem.target = self
+            menu.addItem(selectAllItem)
+        }
+        return menu
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         guard let controller = interactionController else { return false }
         switch menuItem.action {
-        case #selector(copy(_:)), #selector(cut(_:)), #selector(delete(_:)):
+        case #selector(copy(_:)), #selector(cut(_:)), #selector(delete(_:)), #selector(contextDuplicate(_:)):
             return !controller.sceneStore.selectedElementIDs.isEmpty
         case #selector(paste(_:)):
             return controller.canPasteClipboard?() ?? false
@@ -1419,6 +2154,10 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
         window?.makeFirstResponder(self)
         let loc = flippedPoint(from: event)
         if event.clickCount == 2 {
+            if interactionController?.isCreatingMultiPointLinear == true {
+                interactionController?.finishMultiPointLinear(commitTrailingPoint: nil)
+                return
+            }
             interactionController?.handlePointerCancelled()
             interactionController?.handleDoubleTap(viewPoint: loc)
             return
@@ -1532,17 +2271,25 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
             return
         }
 
-        // Escape clears selection, cancels any active interaction, and returns to Select tool.
+        // Escape finishes an active multi-point line/arrow, or clears selection & returns to Select tool.
         if event.keyCode == 53 {
+            if controller.isCreatingMultiPointLinear {
+                controller.finishMultiPointLinear(commitTrailingPoint: nil)
+                return
+            }
             controller.handlePointerCancelled()
             controller.sceneStore.clearSelection()
             controller.sceneStore.activeTool = .select
-            controller.renderer?.selectedIDs = []
+            controller.syncSelectionToRenderer()
             return
         }
 
-        // Return (36) / Keypad Enter (76) edits text inside a selected shape or text element (like web Excalidraw).
+        // Return (36) / Keypad Enter (76) commits an active multi-point line/arrow, or edits text inside a selected shape.
         if event.keyCode == 36 || event.keyCode == 76 {
+            if controller.isCreatingMultiPointLinear {
+                controller.finishMultiPointLinear(commitTrailingPoint: nil)
+                return
+            }
             let selected = controller.sceneStore.selectedElements
             if selected.count == 1, let target = selected.first {
                 switch target.type {
@@ -1560,18 +2307,12 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
             }
         }
 
-        // Backspace (51) / Forward Delete (117) deletes selected elements.
-        if event.keyCode == 51 || event.keyCode == 117 {
-            if !controller.sceneStore.selectedElementIDs.isEmpty {
-                controller.sceneStore.deleteElements(ids: controller.sceneStore.selectedElementIDs)
-                controller.renderer?.updateScene(
-                    document: controller.sceneStore.document,
-                    camera: controller.sceneStore.camera,
-                    selectedIDs: controller.sceneStore.selectedElementIDs,
-                    spatialIndex: controller.sceneStore.spatialIndex,
-                    documentRevision: controller.sceneStore.documentRevision
-                )
-            }
+        // Backspace (51) / Forward Delete (117) deletes focused bend point or selected elements.
+        if event.keyCode == 51 || event.keyCode == 117
+            || event.charactersIgnoringModifiers == "\u{7F}"
+            || event.charactersIgnoringModifiers == "\u{08}"
+            || event.charactersIgnoringModifiers == "\u{F728}" {
+            _ = controller.handleDeleteKey()
             return
         }
 
@@ -1611,6 +2352,7 @@ public struct MetalCanvasView: NSViewRepresentable {
     @ObservedObject public var sceneStore: SceneStore
     public var gridMode: CanvasGridMode
     public var hiddenElementIDs: Set<String>
+    public var isInlineTextEditing: Bool
     public var applePencilOnlyDrawing: Bool
     public var onViewportSizeChanged: (CGSize) -> Void
     public var onRequestTextEdit: (CGPoint, ExcalidrawElement?) -> Void
@@ -1624,6 +2366,7 @@ public struct MetalCanvasView: NSViewRepresentable {
         sceneStore: SceneStore,
         gridMode: CanvasGridMode = .dots,
         hiddenElementIDs: Set<String> = [],
+        isInlineTextEditing: Bool = false,
         applePencilOnlyDrawing: Bool = true,
         onViewportSizeChanged: @escaping (CGSize) -> Void = { _ in },
         onRequestTextEdit: @escaping (CGPoint, ExcalidrawElement?) -> Void = { _, _ in },
@@ -1636,6 +2379,7 @@ public struct MetalCanvasView: NSViewRepresentable {
         self.sceneStore = sceneStore
         self.gridMode = gridMode
         self.hiddenElementIDs = hiddenElementIDs
+        self.isInlineTextEditing = isInlineTextEditing
         self.applePencilOnlyDrawing = applePencilOnlyDrawing
         self.onViewportSizeChanged = onViewportSizeChanged
         self.onRequestTextEdit = onRequestTextEdit
@@ -1658,6 +2402,7 @@ public struct MetalCanvasView: NSViewRepresentable {
         }
         view.interactionController = context.coordinator.interactionController
         view.onViewportSizeChanged = onViewportSizeChanged
+        context.coordinator.interactionController.isInlineTextEditing = isInlineTextEditing
         context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
         context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
         context.coordinator.interactionController.onCopySelection = onCopySelection
@@ -1675,6 +2420,7 @@ public struct MetalCanvasView: NSViewRepresentable {
         if let interactive = nsView as? InteractiveMetalNSView {
             interactive.onViewportSizeChanged = onViewportSizeChanged
         }
+        context.coordinator.interactionController.isInlineTextEditing = isInlineTextEditing
         context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
         context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
         context.coordinator.interactionController.onCopySelection = onCopySelection
@@ -1693,6 +2439,24 @@ public struct MetalCanvasView: NSViewRepresentable {
         let interactionController: CanvasInteractionController
         weak var hostView: MTKView?
         nonisolated(unsafe) private var observerTokens: [NSObjectProtocol] = []
+        nonisolated(unsafe) private var keyMonitorToken: Any?
+
+        private static func isTextInputResponder(_ responder: NSResponder?) -> Bool {
+            guard let responder else { return false }
+            if responder is NSText || responder is NSTextView || responder is NSTextField || responder is NSSearchField {
+                return true
+            }
+            if let view = responder as? NSView {
+                var cursor: NSView? = view
+                while let current = cursor {
+                    if current is NSText || current is NSTextView || current is NSTextField || current is NSSearchField {
+                        return true
+                    }
+                    cursor = current.superview
+                }
+            }
+            return false
+        }
 
         init(sceneStore: SceneStore) {
             let renderer = MetalCanvasRenderer()
@@ -1736,9 +2500,59 @@ public struct MetalCanvasView: NSViewRepresentable {
                     }
                 }
             )
+
+            // Window-scoped keyboard monitor ensures Backspace / Forward Delete / Cmd+Delete always delete
+            // selected canvas elements even after clicking SwiftUI toolbar or inspector controls,
+            // while never intercepting text input fields, inline text editing, alerts, or sheets.
+            keyMonitorToken = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard Thread.isMainThread else { return event }
+                let keyCode = event.keyCode
+                let chars = event.charactersIgnoringModifiers
+                let modifierRaw = event.modifierFlags.rawValue
+                let eventWindowID = event.window.map(ObjectIdentifier.init)
+
+                let consumed: Bool = MainActor.assumeIsolated {
+                    guard let self,
+                          let view = self.hostView,
+                          let window = view.window,
+                          ObjectIdentifier(window) == eventWindowID,
+                          window.isKeyWindow,
+                          window.attachedSheet == nil,
+                          NSApp.modalWindow == nil,
+                          !self.interactionController.isInlineTextEditing,
+                          !Self.isTextInputResponder(window.firstResponder) else {
+                        return false
+                    }
+
+                    let mods = NSEvent.ModifierFlags(rawValue: modifierRaw)
+                    let isDeleteKey = keyCode == 51
+                        || keyCode == 117
+                        || chars == "\u{7F}"
+                        || chars == "\u{08}"
+                        || chars == "\u{F728}"
+
+                    if isDeleteKey && mods.intersection([.control, .option]).isEmpty {
+                        if self.interactionController.handleDeleteKey() {
+                            return true
+                        }
+                    }
+
+                    if self.interactionController.isCreatingMultiPointLinear,
+                       (keyCode == 36 || keyCode == 76 || keyCode == 53) {
+                        self.interactionController.finishMultiPointLinear(commitTrailingPoint: nil)
+                        return true
+                    }
+
+                    return false
+                }
+                return consumed ? nil : event
+            }
         }
 
         deinit {
+            if let keyMonitorToken {
+                NSEvent.removeMonitor(keyMonitorToken)
+            }
             let nc = NotificationCenter.default
             for token in observerTokens {
                 nc.removeObserver(token)

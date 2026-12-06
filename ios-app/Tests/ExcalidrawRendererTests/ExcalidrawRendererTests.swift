@@ -584,6 +584,45 @@ struct ExcalidrawRendererTests {
         #expect(renderer.staticArenaBufferLength > 0)
     }
 
+    @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+    @MainActor
+    func linearSelectionRendersVertexAndMidpointBendHandlesForCurvedLines() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let renderer = try #require(MetalCanvasRenderer(device: device))
+
+        let curvedLine = ExcalidrawElement.makeLine(
+            id: "curve-1",
+            x: 60,
+            y: 160,
+            points: [[0, 0], [110, -75], [220, 0]],
+            strokeColor: "#1971c2",
+            strokeWidth: 2,
+            roundness: .proportional,
+            seed: 55
+        )
+        let selectionMesh = Tessellator.tessellateSelection(
+            elements: [curvedLine],
+            selectedIDs: [curvedLine.id],
+            zoom: 1.0,
+            focusedLinearPointIndex: 1
+        )
+        #expect(selectionMesh.strokeVertices.count > 60)
+        #expect(selectionMesh.strokeVertices.count % 3 == 0)
+        assertAllVerticesFinite(selectionMesh.strokeVertices)
+
+        renderer.focusedLinearPointIndex = 1
+        let tex = try #require(
+            renderer.renderToTexture(
+                document: ExcalidrawDocument(elements: [curvedLine]),
+                camera: CanvasCamera(scrollX: 0, scrollY: 0, zoom: 1.0),
+                size: CGSize(width: 360, height: 260),
+                scale: 1.0,
+                selectedIDs: [curvedLine.id]
+            )
+        )
+        #expect(metalTextureContainsNonWhitePixels(tex))
+    }
+
     // MARK: - Fixtures & Pixel Inspection Helpers
 
     private func makeRichTestDocument() -> ExcalidrawDocument {

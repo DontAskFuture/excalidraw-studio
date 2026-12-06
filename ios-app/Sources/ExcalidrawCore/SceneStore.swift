@@ -166,6 +166,8 @@ public final class SceneStore: ObservableObject {
     @Published public var activeRoughness: Double = 1.0
     @Published public var activeOpacity: Double = 100.0
     @Published public var activeFontSize: Double = 20.0
+    /// Default curve mode for newly drawn multi-point lines & arrows (`true` = smooth curved spline, `false` = sharp corners).
+    @Published public var activeLinearCurved: Bool = true
 
     @Published public private(set) var canUndo: Bool = false
     @Published public private(set) var canRedo: Bool = false
@@ -1031,6 +1033,303 @@ public final class SceneStore: ObservableObject {
         isDirty = true
     }
 
+    // MARK: Multi-Point Linear & Curve Editing
+
+    /// Replaces the absolute scene-space control points of a `.line` or `.arrow` element,
+    /// normalizing `packedPoints[0] == (0, 0)`, baking rotation (`angle = 0`), and recentering bound labels.
+    public func setLinearPoints(
+        id: String,
+        absolutePoints: [CGPoint],
+        roundness: Roundness?? = nil,
+        elbowed: Bool? = nil,
+        startBinding: ElementBinding?? = nil,
+        endBinding: ElementBinding?? = nil,
+        recordHistory: Bool = true
+    ) {
+        guard absolutePoints.count >= 2,
+              let idx = document.elements.firstIndex(where: { $0.id == id && !$0.isDeleted }),
+              (document.elements[idx].type == .line || document.elements[idx].type == .arrow) else {
+            return
+        }
+        if recordHistory && !isInInteractiveEdit {
+            pushUndoSnapshot()
+        }
+
+        let nowMs = ExcalidrawElement.currentTimestampMs()
+        let normalized = ElementGeometry.normalizedLinearPoints(absolutePoints)
+        document.elements[idx].x = Double(normalized.origin.x)
+        document.elements[idx].y = Double(normalized.origin.y)
+        document.elements[idx].packedPoints = normalized.packed
+        document.elements[idx].width = max(normalized.width, document.elements[idx].type == .arrow ? 1.0 : 0.0)
+        document.elements[idx].height = normalized.height
+        document.elements[idx].angle = 0
+
+        if let roundness {
+            document.elements[idx].roundness = roundness
+        }
+        if let elbowed {
+            document.elements[idx].elbowed = elbowed
+        }
+        if let startBinding {
+            let oldStartID = document.elements[idx].startBinding?.elementId
+            document.elements[idx].startBinding = startBinding
+            syncArrowBoundReference(arrowID: id, oldTargetID: oldStartID, newTargetID: startBinding?.elementId, nowMs: nowMs)
+        }
+        if let endBinding {
+            let oldEndID = document.elements[idx].endBinding?.elementId
+            document.elements[idx].endBinding = endBinding
+            syncArrowBoundReference(arrowID: id, oldTargetID: oldEndID, newTargetID: endBinding?.elementId, nowMs: nowMs)
+        }
+        document.elements[idx].bumpVersion(nowMs: nowMs)
+
+        recenterBoundLabels(forLinearElement: document.elements[idx], nowMs: nowMs)
+        isDirty = true
+    }
+
+    /// Inserts a new control point on a `.line`/`.arrow` after `segmentIndex`.
+    /// When `autoCurveFromStraight` is true and the line only had 2 points, promotes it to `.proportional` curved mode.
+    @discardableResult
+    public func insertLinearControlPoint(
+        id: String,
+        afterSegmentIndex segmentIndex: Int,
+        at scenePoint: CGPoint,
+        autoCurveFromStraight: Bool = true,
+        recordHistory: Bool = true
+    ) -> Int? {
+        guard let el = document.element(withID: id),
+              !el.isDeleted,
+              (el.type == .line || el.type == .arrow) else {
+            return nil
+        }
+        var pts = ElementGeometry.linearScenePoints(of: el)
+        guard pts.count >= 2, segmentIndex >= 0, segmentIndex < pts.count - 1 else {
+            return nil
+        }
+        let wasTwoPoint = pts.count == 2
+        let insertIndex = segmentIndex + 1
+        pts.insert(scenePoint, at: insertIndex)
+
+        let roundnessUpdate: Roundness?? = (autoCurveFromStraight && wasTwoPoint) ? .some(.proportional) : nil
+        let elbowedUpdate: Bool? = (autoCurveFromStraight && wasTwoPoint) ? false : nil
+        setLinearPoints(
+            id: id,
+            absolutePoints: pts,
+            roundness: roundnessUpdate,
+            elbowed: elbowedUpdate,
+            recordHistory: recordHistory
+        )
+        return insertIndex
+    }
+
+    /// Removes control point `pointIndex` from a multi-point `.line` or `.arrow` (preserving at least 2 points).
+    @discardableResult
+    public func removeLinearControlPoint(
+        id: String,
+        at pointIndex: Int,
+        recordHistory: Bool = true
+    ) -> Bool {
+        guard let el = document.element(withID: id),
+              !el.isDeleted,
+              (el.type == .line || el.type == .arrow) else {
+            return false
+        }
+        var pts = ElementGeometry.linearScenePoints(of: el)
+        guard pts.count > 2, pointIndex >= 0, pointIndex < pts.count else {
+            return false
+        }
+        pts.remove(at: pointIndex)
+        setLinearPoints(id: id, absolutePoints: pts, recordHistory: recordHistory)
+        return true
+    }
+
+    /// Inserts an editable bend point on the longest segment of a `.line` or `.arrow`.
+    /// If the element only has 2 points and `curved` is true, offsets the new point perpendicular to the line
+    /// so the curve becomes immediately visible and easy to grab.
+    @discardableResult
+    public func addLinearBendPoint(
+        id: String,
+        curved: Bool = true,
+        recordHistory: Bool = true
+    ) -> Int? {
+        guard let el = document.element(withID: id),
+              !el.isDeleted,
+              (el.type == .line || el.type == .arrow) else {
+            return nil
+        }
+        var pts = ElementGeometry.linearScenePoints(of: el)
+        guard pts.count >= 2 else { return nil }
+
+        var longestIdx = 0
+        var longestDist: Double = -1
+        for i in 0..<(pts.count - 1) {
+            let d = hypot(Double(pts[i + 1].x - pts[i].x), Double(pts[i + 1].y - pts[i].y))
+            if d > longestDist {
+                longestDist = d
+                longestIdx = i
+            }
+        }
+
+        let a = pts[longestIdx]
+        let b = pts[longestIdx + 1]
+        let mids = ElementGeometry.linearSegmentMidpoints(of: el)
+        var newPt = longestIdx < mids.count
+            ? mids[longestIdx]
+            : CGPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5)
+
+        if pts.count == 2 {
+            let dx = Double(b.x - a.x)
+            let dy = Double(b.y - a.y)
+            let len = max(hypot(dx, dy), 1.0)
+            let offset = min(max(len * 0.18, 24.0), 72.0)
+            // Perpendicular vector preferring an upward/outward arch (-dy/len, dx/len) or flipped if pointing down.
+            var nx = -dy / len
+            var ny = dx / len
+            if ny > 0.15 {
+                nx = -nx
+                ny = -ny
+            }
+            newPt = CGPoint(x: Double(newPt.x) + nx * offset, y: Double(newPt.y) + ny * offset)
+        }
+
+        let insertIndex = longestIdx + 1
+        pts.insert(newPt, at: insertIndex)
+        setLinearPoints(
+            id: id,
+            absolutePoints: pts,
+            roundness: curved ? .some(.proportional) : .some(nil),
+            elbowed: false,
+            recordHistory: recordHistory
+        )
+        return insertIndex
+    }
+
+    /// Converts selected `.line`/`.arrow` elements between `.straight` (2-point), `.sharp` (multi-point angular),
+    /// and `.curved` (smooth Catmull-Rom spline, auto-inserting a gentle midpoint bend on 2-point straight lines).
+    public func setLinearStyle(
+        ids: Set<String>,
+        style: LinearEdgeStyle,
+        recordHistory: Bool = true
+    ) {
+        activeLinearCurved = (style == .curved)
+        let targetIDs = ids.filter { id in
+            guard let el = document.element(withID: id), !el.isDeleted else { return false }
+            return el.type == .line || el.type == .arrow
+        }
+        guard !targetIDs.isEmpty else { return }
+
+        if recordHistory && !isInInteractiveEdit {
+            pushUndoSnapshot()
+        }
+        let nowMs = ExcalidrawElement.currentTimestampMs()
+
+        for id in targetIDs {
+            guard let idx = document.elements.firstIndex(where: { $0.id == id && !$0.isDeleted }) else {
+                continue
+            }
+            let el = document.elements[idx]
+            var pts = ElementGeometry.linearScenePoints(of: el)
+            guard pts.count >= 2 else { continue }
+
+            switch style {
+            case .straight:
+                let endpoints = [pts[0], pts[pts.count - 1]]
+                let norm = ElementGeometry.normalizedLinearPoints(endpoints)
+                document.elements[idx].x = Double(norm.origin.x)
+                document.elements[idx].y = Double(norm.origin.y)
+                document.elements[idx].packedPoints = norm.packed
+                document.elements[idx].width = max(norm.width, el.type == .arrow ? 1.0 : 0.0)
+                document.elements[idx].height = norm.height
+                document.elements[idx].angle = 0
+                document.elements[idx].roundness = nil
+                document.elements[idx].elbowed = false
+
+            case .sharp:
+                let norm = ElementGeometry.normalizedLinearPoints(pts)
+                document.elements[idx].x = Double(norm.origin.x)
+                document.elements[idx].y = Double(norm.origin.y)
+                document.elements[idx].packedPoints = norm.packed
+                document.elements[idx].width = max(norm.width, el.type == .arrow ? 1.0 : 0.0)
+                document.elements[idx].height = norm.height
+                document.elements[idx].angle = 0
+                document.elements[idx].roundness = nil
+                document.elements[idx].elbowed = false
+
+            case .curved:
+                if pts.count == 2 {
+                    let a = pts[0]
+                    let b = pts[1]
+                    let dx = Double(b.x - a.x)
+                    let dy = Double(b.y - a.y)
+                    let len = max(hypot(dx, dy), 1.0)
+                    let offset = min(max(len * 0.18, 24.0), 72.0)
+                    var nx = -dy / len
+                    var ny = dx / len
+                    if ny > 0.15 {
+                        nx = -nx
+                        ny = -ny
+                    }
+                    let mid = CGPoint(
+                        x: (Double(a.x) + Double(b.x)) * 0.5 + nx * offset,
+                        y: (Double(a.y) + Double(b.y)) * 0.5 + ny * offset
+                    )
+                    pts.insert(mid, at: 1)
+                }
+                let norm = ElementGeometry.normalizedLinearPoints(pts)
+                document.elements[idx].x = Double(norm.origin.x)
+                document.elements[idx].y = Double(norm.origin.y)
+                document.elements[idx].packedPoints = norm.packed
+                document.elements[idx].width = max(norm.width, el.type == .arrow ? 1.0 : 0.0)
+                document.elements[idx].height = norm.height
+                document.elements[idx].angle = 0
+                document.elements[idx].roundness = .proportional
+                document.elements[idx].elbowed = false
+            }
+
+            document.elements[idx].bumpVersion(nowMs: nowMs)
+            recenterBoundLabels(forLinearElement: document.elements[idx], nowMs: nowMs)
+        }
+        isDirty = true
+    }
+
+    private func syncArrowBoundReference(
+        arrowID: String,
+        oldTargetID: String?,
+        newTargetID: String?,
+        nowMs: Int64
+    ) {
+        if oldTargetID == newTargetID { return }
+        if let oldID = oldTargetID,
+           let oldIdx = document.elements.firstIndex(where: { $0.id == oldID && !$0.isDeleted }),
+           var bound = document.elements[oldIdx].boundElements {
+            let filtered = bound.filter { $0.id != arrowID }
+            if filtered.count != bound.count {
+                bound = filtered
+                document.elements[oldIdx].boundElements = bound
+                document.elements[oldIdx].bumpVersion(nowMs: nowMs)
+            }
+        }
+        if let newID = newTargetID,
+           let newIdx = document.elements.firstIndex(where: { $0.id == newID && !$0.isDeleted }) {
+            var bound = document.elements[newIdx].boundElements ?? []
+            if !bound.contains(where: { $0.id == arrowID }) {
+                bound.append(BoundElement(id: arrowID, type: "arrow"))
+                document.elements[newIdx].boundElements = bound
+                document.elements[newIdx].bumpVersion(nowMs: nowMs)
+            }
+        }
+    }
+
+    private func recenterBoundLabels(forLinearElement linear: ExcalidrawElement, nowMs: Int64) {
+        let mid = ElementGeometry.linearArcMidpoint(of: linear)
+        for lblIdx in document.elements.indices {
+            if !document.elements[lblIdx].isDeleted && document.elements[lblIdx].containerId == linear.id {
+                document.elements[lblIdx].x = Double(mid.x) - document.elements[lblIdx].width * 0.5
+                document.elements[lblIdx].y = Double(mid.y) - document.elements[lblIdx].height * 0.5
+                document.elements[lblIdx].bumpVersion(nowMs: nowMs)
+            }
+        }
+    }
+
     public func setViewBackgroundColor(_ hex: String, recordHistory: Bool = true) {
         if recordHistory && !isInInteractiveEdit {
             pushUndoSnapshot()
@@ -1058,15 +1357,7 @@ public final class SceneStore: ObservableObject {
             // Skip if both endpoints were already translated as a unit with the arrow itself.
             if affectedShapeIDs.contains(el.id) { continue }
 
-            let rawPts = el.points ?? [[0, 0], [el.width, el.height]]
-            guard rawPts.count >= 2, rawPts[0].count >= 2, rawPts[rawPts.count - 1].count >= 2 else {
-                continue
-            }
-
-            var absPts = rawPts.compactMap { pair -> CGPoint? in
-                guard pair.count >= 2 else { return nil }
-                return CGPoint(x: el.x + pair[0], y: el.y + pair[1])
-            }
+            var absPts = ElementGeometry.linearScenePoints(of: el)
             guard absPts.count >= 2 else { continue }
 
             let startShape = startTargetID.flatMap { shapesByID[$0] }
@@ -1074,7 +1365,9 @@ public final class SceneStore: ObservableObject {
 
             if let sShape = startShape {
                 let targetPt: CGPoint
-                if let eShape = endShape {
+                if absPts.count >= 3 {
+                    targetPt = absPts[1]
+                } else if let eShape = endShape {
                     let eBox = ElementGeometry.boundingBox(of: eShape)
                     targetPt = CGPoint(x: eBox.midX, y: eBox.midY)
                 } else {
@@ -1086,7 +1379,9 @@ public final class SceneStore: ObservableObject {
 
             if let eShape = endShape {
                 let targetPt: CGPoint
-                if let sShape = startShape {
+                if absPts.count >= 3 {
+                    targetPt = absPts[absPts.count - 2]
+                } else if let sShape = startShape {
                     let sBox = ElementGeometry.boundingBox(of: sShape)
                     targetPt = CGPoint(x: sBox.midX, y: sBox.midY)
                 } else {
@@ -1096,33 +1391,17 @@ public final class SceneStore: ObservableObject {
                 absPts[absPts.count - 1] = ElementGeometry.anchorPoint(for: eShape, toward: targetPt, gap: gap)
             }
 
-            let newOrigin = absPts[0]
-            let newRelPts = absPts.map { [Double($0.x - newOrigin.x), Double($0.y - newOrigin.y)] }
-            var minX = Double.infinity, minY = Double.infinity
-            var maxX = -Double.infinity, maxY = -Double.infinity
-            for pt in newRelPts {
-                minX = min(minX, pt[0]); maxX = max(maxX, pt[0])
-                minY = min(minY, pt[1]); maxY = max(maxY, pt[1])
-            }
-
-            document.elements[idx].x = Double(newOrigin.x)
-            document.elements[idx].y = Double(newOrigin.y)
-            document.elements[idx].points = newRelPts
-            document.elements[idx].width = max(maxX - minX, 1.0)
-            document.elements[idx].height = maxY - minY
+            let norm = ElementGeometry.normalizedLinearPoints(absPts)
+            document.elements[idx].x = Double(norm.origin.x)
+            document.elements[idx].y = Double(norm.origin.y)
+            document.elements[idx].packedPoints = norm.packed
+            document.elements[idx].width = max(norm.width, 1.0)
+            document.elements[idx].height = norm.height
+            document.elements[idx].angle = 0
             document.elements[idx].bumpVersion(nowMs: nowMs)
 
-            // Recenter any bound arrow label text at the arrow's new midpoint.
-            let midX = Double(absPts[0].x + absPts[absPts.count - 1].x) * 0.5
-            let midY = Double(absPts[0].y + absPts[absPts.count - 1].y) * 0.5
-            let arrowID = el.id
-            for lblIdx in document.elements.indices {
-                if !document.elements[lblIdx].isDeleted && document.elements[lblIdx].containerId == arrowID {
-                    document.elements[lblIdx].x = midX - document.elements[lblIdx].width * 0.5
-                    document.elements[lblIdx].y = midY - document.elements[lblIdx].height * 0.5
-                    document.elements[lblIdx].bumpVersion(nowMs: nowMs)
-                }
-            }
+            // Recenter any bound arrow label text at the arrow's new curve/polyline midpoint.
+            recenterBoundLabels(forLinearElement: document.elements[idx], nowMs: nowMs)
         }
     }
 
