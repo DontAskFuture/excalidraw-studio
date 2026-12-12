@@ -278,6 +278,27 @@ public final class SceneStore: ObservableObject {
         isDirty = false
     }
 
+    /// Executes an arbitrary multi-element mutation inside a single atomic undoable step.
+    /// Ideal for AI canvas edit proposals so a single `undo()` reverts the entire batch cleanly.
+    @discardableResult
+    public func applyAtomicDocumentMutation<T>(
+        selectedIDsAfter: Set<String>? = nil,
+        _ mutate: (inout ExcalidrawDocument) -> T
+    ) -> T {
+        pushUndoSnapshot()
+        var copy = document
+        let result = mutate(&copy)
+        self.document = copy
+        let activeIDs = Set(copy.activeElements.map(\.id))
+        if let selectedIDsAfter {
+            self.selectedElementIDs = selectedIDsAfter.intersection(activeIDs)
+        } else {
+            self.selectedElementIDs = self.selectedElementIDs.intersection(activeIDs)
+        }
+        self.isDirty = true
+        return result
+    }
+
     // MARK: Undo / Redo (Element-Level Diffs)
 
     private func internFilesIntoAssetPool(_ files: [String: ExcalidrawBinaryFile]) {

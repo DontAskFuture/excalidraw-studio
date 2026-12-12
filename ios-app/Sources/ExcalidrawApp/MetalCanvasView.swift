@@ -51,17 +51,25 @@ final class CanvasInteractionController {
         case marquee(startScenePoint: CGPoint)
         case erasing
         case drawingFreehand(points: [FreehandPoint])
+        case lassoQuoting(points: [CGPoint])
     }
 
     unowned let sceneStore: SceneStore
     weak var renderer: MetalCanvasRenderer?
     var isInlineTextEditing: Bool = false
+    var isAIChatEnabled: Bool = false
+    var isLassoQuoteActive: Bool = false
+    var highlightedQuoteRect: CGRect? = nil
     var onRequestTextEdit: ((CGPoint, ExcalidrawElement?) -> Void)?
     var onPencilDoubleTap: (() -> Void)?
     var onCopySelection: (() -> Void)?
     var onCutSelection: (() -> Void)?
     var onPasteClipboard: ((CGPoint?) -> Void)?
     var canPasteClipboard: (() -> Bool)?
+    var onLassoQuoteCompleted: (([CGPoint]) -> Void)?
+    var onLassoQuoteCancelled: (() -> Void)?
+    var onQuoteSelectionInAI: (() -> Void)?
+    var onStartLassoQuoteMode: (() -> Void)?
 
     private(set) var lastHoverScenePoint: CGPoint?
     private var lastHoverAtCopy: CGPoint?
@@ -129,6 +137,12 @@ final class CanvasInteractionController {
         renderer?.transientOverrides = transientOverrides
         renderer?.focusedLinearPointIndex = focusedLinearPointIndex
         renderer?.showDraftLinearHandles = isCreatingMultiPointLinear
+        renderer?.highlightedQuoteRect = highlightedQuoteRect
+        if case .lassoQuoting(let pts) = mode {
+            renderer?.lassoQuotePoints = pts
+        } else if renderer?.lassoQuotePoints.isEmpty == false {
+            renderer?.lassoQuotePoints = []
+        }
         renderer?.updateScene(
             document: sceneStore.document,
             camera: liveCamera,
@@ -202,6 +216,16 @@ final class CanvasInteractionController {
         let camera = liveCamera
         let scenePoint = camera.screenToScene(viewPoint)
         let tolerance = max(8.0 / max(camera.zoom, 0.2), 6.0)
+
+        // Circle-to-Quote AI lasso intercepts drag without modifying the scene document.
+        if isLassoQuoteActive {
+            focusedLinearPointIndex = nil
+            mode = .lassoQuoting(points: [scenePoint])
+            renderer?.lassoQuotePoints = [scenePoint]
+            renderer?.setInteractiveRendering(true)
+            pushTransientStateToRenderer()
+            return
+        }
 
         // While actively building a multi-point line/arrow, each click appends a new control vertex
         // (or closes a polygon if clicking near the starting vertex of a `.line`).
@@ -437,6 +461,16 @@ final class CanvasInteractionController {
         let scenePoint = camera.screenToScene(viewPoint)
         let tolerance = max(8.0 / max(camera.zoom, 0.2), 6.0)
 
+        // Circle-to-Quote AI lasso intercepts drag without modifying the scene document.
+        if isLassoQuoteActive {
+            focusedLinearPointIndex = nil
+            mode = .lassoQuoting(points: [scenePoint])
+            renderer?.lassoQuotePoints = [scenePoint]
+            renderer?.setInteractiveRendering(true)
+            pushTransientStateToRenderer()
+            return
+        }
+
         switch mode {
         case .idle:
             break
@@ -614,6 +648,18 @@ final class CanvasInteractionController {
                 simulatePressure: true
             )
             return
+
+        case .lassoQuoting(var points):
+            if let last = points.last {
+                let d = hypot(Double(scenePoint.x - last.x), Double(scenePoint.y - last.y))
+                if d < 2.0 / max(liveCamera.zoom, 0.2) {
+                    return
+                }
+            }
+            points.append(scenePoint)
+            mode = .lassoQuoting(points: points)
+            renderer?.lassoQuotePoints = points
+            return
         }
 
         pushTransientStateToRenderer()
@@ -750,6 +796,18 @@ final class CanvasInteractionController {
                 sceneStore.addElement(finalStroke, select: false)
             }
             draftElement = nil
+
+        case .lassoQuoting(let points):
+            renderer?.lassoQuotePoints = []
+            mode = .idle
+            pushTransientStateToRenderer()
+            renderer?.setInteractiveRendering(false)
+            if points.count >= 3 {
+                onLassoQuoteCompleted?(points)
+            } else {
+                onLassoQuoteCancelled?()
+            }
+            return
         }
 
         mode = .idle
@@ -765,6 +823,8 @@ final class CanvasInteractionController {
             flushCameraToStoreImmediately()
         case .drawingFreehand:
             renderer?.clearLiveFreedraw()
+        case .lassoQuoting:
+            renderer?.lassoQuotePoints = []
         default:
             break
         }
@@ -979,6 +1039,12 @@ final class CanvasInteractionController {
         renderer?.transientOverrides = transientOverrides
         renderer?.focusedLinearPointIndex = focusedLinearPointIndex
         renderer?.showDraftLinearHandles = isCreatingMultiPointLinear
+        renderer?.highlightedQuoteRect = highlightedQuoteRect
+        if case .lassoQuoting(let pts) = mode {
+            renderer?.lassoQuotePoints = pts
+        } else if renderer?.lassoQuotePoints.isEmpty == false {
+            renderer?.lassoQuotePoints = []
+        }
         renderer?.updateScene(
             document: sceneStore.document,
             camera: liveCamera,
@@ -1815,6 +1881,9 @@ public struct MetalCanvasView: UIViewRepresentable {
     public var isDarkMode: Bool
     public var hiddenElementIDs: Set<String>
     public var isInlineTextEditing: Bool
+    public var isAIChatEnabled: Bool
+    public var isLassoQuoteActive: Bool
+    public var highlightedQuoteRect: CGRect?
     public var applePencilOnlyDrawing: Bool
     public var onViewportSizeChanged: (CGSize) -> Void
     public var onRequestTextEdit: (CGPoint, ExcalidrawElement?) -> Void
@@ -1823,6 +1892,10 @@ public struct MetalCanvasView: UIViewRepresentable {
     public var onCutSelection: () -> Void
     public var onPasteClipboard: (CGPoint?) -> Void
     public var canPasteClipboard: () -> Bool
+    public var onLassoQuoteCompleted: ([CGPoint]) -> Void
+    public var onLassoQuoteCancelled: () -> Void
+    public var onQuoteSelectionInAI: () -> Void
+    public var onStartLassoQuoteMode: () -> Void
 
     public init(
         sceneStore: SceneStore,
@@ -1830,6 +1903,9 @@ public struct MetalCanvasView: UIViewRepresentable {
         isDarkMode: Bool = false,
         hiddenElementIDs: Set<String> = [],
         isInlineTextEditing: Bool = false,
+        isAIChatEnabled: Bool = false,
+        isLassoQuoteActive: Bool = false,
+        highlightedQuoteRect: CGRect? = nil,
         applePencilOnlyDrawing: Bool = true,
         onViewportSizeChanged: @escaping (CGSize) -> Void = { _ in },
         onRequestTextEdit: @escaping (CGPoint, ExcalidrawElement?) -> Void = { _, _ in },
@@ -1837,13 +1913,20 @@ public struct MetalCanvasView: UIViewRepresentable {
         onCopySelection: @escaping () -> Void = {},
         onCutSelection: @escaping () -> Void = {},
         onPasteClipboard: @escaping (CGPoint?) -> Void = { _ in },
-        canPasteClipboard: @escaping () -> Bool = { false }
+        canPasteClipboard: @escaping () -> Bool = { false },
+        onLassoQuoteCompleted: @escaping ([CGPoint]) -> Void = { _ in },
+        onLassoQuoteCancelled: @escaping () -> Void = {},
+        onQuoteSelectionInAI: @escaping () -> Void = {},
+        onStartLassoQuoteMode: @escaping () -> Void = {}
     ) {
         self.sceneStore = sceneStore
         self.gridMode = gridMode
         self.isDarkMode = isDarkMode
         self.hiddenElementIDs = hiddenElementIDs
         self.isInlineTextEditing = isInlineTextEditing
+        self.isAIChatEnabled = isAIChatEnabled
+        self.isLassoQuoteActive = isLassoQuoteActive
+        self.highlightedQuoteRect = highlightedQuoteRect
         self.applePencilOnlyDrawing = applePencilOnlyDrawing
         self.onViewportSizeChanged = onViewportSizeChanged
         self.onRequestTextEdit = onRequestTextEdit
@@ -1852,6 +1935,10 @@ public struct MetalCanvasView: UIViewRepresentable {
         self.onCutSelection = onCutSelection
         self.onPasteClipboard = onPasteClipboard
         self.canPasteClipboard = canPasteClipboard
+        self.onLassoQuoteCompleted = onLassoQuoteCompleted
+        self.onLassoQuoteCancelled = onLassoQuoteCancelled
+        self.onQuoteSelectionInAI = onQuoteSelectionInAI
+        self.onStartLassoQuoteMode = onStartLassoQuoteMode
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -1868,12 +1955,19 @@ public struct MetalCanvasView: UIViewRepresentable {
         view.applePencilOnlyDrawing = applePencilOnlyDrawing
         view.onViewportSizeChanged = onViewportSizeChanged
         context.coordinator.interactionController.isInlineTextEditing = isInlineTextEditing
+        context.coordinator.interactionController.isAIChatEnabled = isAIChatEnabled
+        context.coordinator.interactionController.isLassoQuoteActive = isLassoQuoteActive
+        context.coordinator.interactionController.highlightedQuoteRect = highlightedQuoteRect
         context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
         context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
         context.coordinator.interactionController.onCopySelection = onCopySelection
         context.coordinator.interactionController.onCutSelection = onCutSelection
         context.coordinator.interactionController.onPasteClipboard = onPasteClipboard
         context.coordinator.interactionController.canPasteClipboard = canPasteClipboard
+        context.coordinator.interactionController.onLassoQuoteCompleted = onLassoQuoteCompleted
+        context.coordinator.interactionController.onLassoQuoteCancelled = onLassoQuoteCancelled
+        context.coordinator.interactionController.onQuoteSelectionInAI = onQuoteSelectionInAI
+        context.coordinator.interactionController.onStartLassoQuoteMode = onStartLassoQuoteMode
         context.coordinator.interactionController.syncRendererState(
             gridMode: gridMode,
             isDarkMode: isDarkMode,
@@ -1888,12 +1982,19 @@ public struct MetalCanvasView: UIViewRepresentable {
             interactive.onViewportSizeChanged = onViewportSizeChanged
         }
         context.coordinator.interactionController.isInlineTextEditing = isInlineTextEditing
+        context.coordinator.interactionController.isAIChatEnabled = isAIChatEnabled
+        context.coordinator.interactionController.isLassoQuoteActive = isLassoQuoteActive
+        context.coordinator.interactionController.highlightedQuoteRect = highlightedQuoteRect
         context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
         context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
         context.coordinator.interactionController.onCopySelection = onCopySelection
         context.coordinator.interactionController.onCutSelection = onCutSelection
         context.coordinator.interactionController.onPasteClipboard = onPasteClipboard
         context.coordinator.interactionController.canPasteClipboard = canPasteClipboard
+        context.coordinator.interactionController.onLassoQuoteCompleted = onLassoQuoteCompleted
+        context.coordinator.interactionController.onLassoQuoteCancelled = onLassoQuoteCancelled
+        context.coordinator.interactionController.onQuoteSelectionInAI = onQuoteSelectionInAI
+        context.coordinator.interactionController.onStartLassoQuoteMode = onStartLassoQuoteMode
         context.coordinator.interactionController.syncRendererState(
             gridMode: gridMode,
             isDarkMode: isDarkMode,
@@ -1961,12 +2062,16 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
     private var lastMiddleMousePoint: CGPoint = .zero
     private var spacebarPreviousTool: ToolType?
     private var lastCursorTool: ToolType?
+    private var lastLassoCursorActive: Bool = false
 
     override var acceptsFirstResponder: Bool { true }
 
     private func cursorForCurrentTool() -> NSCursor {
         if isMiddleMousePanning || isHandPanning {
             return .closedHand
+        }
+        if interactionController?.isLassoQuoteActive == true {
+            return .crosshair
         }
         guard let tool = interactionController?.sceneStore.activeTool else {
             return .arrow
@@ -1985,8 +2090,10 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
 
     func refreshCursorIfNeeded(force: Bool = false) {
         let currentTool = interactionController?.sceneStore.activeTool
-        guard force || currentTool != lastCursorTool else { return }
+        let lassoActive = interactionController?.isLassoQuoteActive ?? false
+        guard force || currentTool != lastCursorTool || lassoActive != lastLassoCursorActive else { return }
         lastCursorTool = currentTool
+        lastLassoCursorActive = lassoActive
         window?.invalidateCursorRects(for: self)
     }
 
@@ -2120,6 +2227,14 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
         controller.syncSelectionToRenderer()
     }
 
+    @objc private func contextQuoteSelectionInAI(_ sender: Any?) {
+        interactionController?.onQuoteSelectionInAI?()
+    }
+
+    @objc private func contextStartLassoQuote(_ sender: Any?) {
+        interactionController?.onStartLassoQuoteMode?()
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let controller = interactionController else { return nil }
         window?.makeFirstResponder(self)
@@ -2183,6 +2298,13 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
             let deleteItem = NSMenuItem(title: "Delete", action: #selector(delete(_:)), keyEquivalent: "")
             deleteItem.target = self
             menu.addItem(deleteItem)
+
+            if controller.isAIChatEnabled {
+                menu.addItem(.separator())
+                let quoteItem = NSMenuItem(title: "Quote Selection in AI Chat", action: #selector(contextQuoteSelectionInAI(_:)), keyEquivalent: "")
+                quoteItem.target = self
+                menu.addItem(quoteItem)
+            }
         } else {
             let pasteItem = NSMenuItem(title: "Paste", action: #selector(paste(_:)), keyEquivalent: "")
             pasteItem.target = self
@@ -2191,6 +2313,13 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
             let selectAllItem = NSMenuItem(title: "Select All", action: #selector(selectAll(_:)), keyEquivalent: "")
             selectAllItem.target = self
             menu.addItem(selectAllItem)
+
+            if controller.isAIChatEnabled {
+                menu.addItem(.separator())
+                let lassoItem = NSMenuItem(title: "Circle to Quote in AI Chat", action: #selector(contextStartLassoQuote(_:)), keyEquivalent: "")
+                lassoItem.target = self
+                menu.addItem(lassoItem)
+            }
         }
         return menu
     }
@@ -2340,8 +2469,14 @@ final class InteractiveMetalNSView: MTKView, NSMenuItemValidation {
             return
         }
 
-        // Escape finishes an active multi-point line/arrow, or clears selection & returns to Select tool.
+        // Escape cancels Circle-to-Quote lasso, finishes an active multi-point line/arrow, or returns to Select tool.
         if event.keyCode == 53 {
+            if controller.isLassoQuoteActive {
+                controller.handlePointerCancelled()
+                controller.onLassoQuoteCancelled?()
+                refreshCursorIfNeeded(force: true)
+                return
+            }
             if controller.isCreatingMultiPointLinear {
                 controller.finishMultiPointLinear(commitTrailingPoint: nil)
                 return
@@ -2424,6 +2559,9 @@ public struct MetalCanvasView: NSViewRepresentable {
     public var isDarkMode: Bool
     public var hiddenElementIDs: Set<String>
     public var isInlineTextEditing: Bool
+    public var isAIChatEnabled: Bool
+    public var isLassoQuoteActive: Bool
+    public var highlightedQuoteRect: CGRect?
     public var applePencilOnlyDrawing: Bool
     public var onViewportSizeChanged: (CGSize) -> Void
     public var onRequestTextEdit: (CGPoint, ExcalidrawElement?) -> Void
@@ -2432,6 +2570,10 @@ public struct MetalCanvasView: NSViewRepresentable {
     public var onCutSelection: () -> Void
     public var onPasteClipboard: (CGPoint?) -> Void
     public var canPasteClipboard: () -> Bool
+    public var onLassoQuoteCompleted: ([CGPoint]) -> Void
+    public var onLassoQuoteCancelled: () -> Void
+    public var onQuoteSelectionInAI: () -> Void
+    public var onStartLassoQuoteMode: () -> Void
 
     public init(
         sceneStore: SceneStore,
@@ -2439,6 +2581,9 @@ public struct MetalCanvasView: NSViewRepresentable {
         isDarkMode: Bool = false,
         hiddenElementIDs: Set<String> = [],
         isInlineTextEditing: Bool = false,
+        isAIChatEnabled: Bool = false,
+        isLassoQuoteActive: Bool = false,
+        highlightedQuoteRect: CGRect? = nil,
         applePencilOnlyDrawing: Bool = true,
         onViewportSizeChanged: @escaping (CGSize) -> Void = { _ in },
         onRequestTextEdit: @escaping (CGPoint, ExcalidrawElement?) -> Void = { _, _ in },
@@ -2446,13 +2591,20 @@ public struct MetalCanvasView: NSViewRepresentable {
         onCopySelection: @escaping () -> Void = {},
         onCutSelection: @escaping () -> Void = {},
         onPasteClipboard: @escaping (CGPoint?) -> Void = { _ in },
-        canPasteClipboard: @escaping () -> Bool = { false }
+        canPasteClipboard: @escaping () -> Bool = { false },
+        onLassoQuoteCompleted: @escaping ([CGPoint]) -> Void = { _ in },
+        onLassoQuoteCancelled: @escaping () -> Void = {},
+        onQuoteSelectionInAI: @escaping () -> Void = {},
+        onStartLassoQuoteMode: @escaping () -> Void = {}
     ) {
         self.sceneStore = sceneStore
         self.gridMode = gridMode
         self.isDarkMode = isDarkMode
         self.hiddenElementIDs = hiddenElementIDs
         self.isInlineTextEditing = isInlineTextEditing
+        self.isAIChatEnabled = isAIChatEnabled
+        self.isLassoQuoteActive = isLassoQuoteActive
+        self.highlightedQuoteRect = highlightedQuoteRect
         self.applePencilOnlyDrawing = applePencilOnlyDrawing
         self.onViewportSizeChanged = onViewportSizeChanged
         self.onRequestTextEdit = onRequestTextEdit
@@ -2461,6 +2613,10 @@ public struct MetalCanvasView: NSViewRepresentable {
         self.onCutSelection = onCutSelection
         self.onPasteClipboard = onPasteClipboard
         self.canPasteClipboard = canPasteClipboard
+        self.onLassoQuoteCompleted = onLassoQuoteCompleted
+        self.onLassoQuoteCancelled = onLassoQuoteCancelled
+        self.onQuoteSelectionInAI = onQuoteSelectionInAI
+        self.onStartLassoQuoteMode = onStartLassoQuoteMode
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -2476,12 +2632,19 @@ public struct MetalCanvasView: NSViewRepresentable {
         view.interactionController = context.coordinator.interactionController
         view.onViewportSizeChanged = onViewportSizeChanged
         context.coordinator.interactionController.isInlineTextEditing = isInlineTextEditing
+        context.coordinator.interactionController.isAIChatEnabled = isAIChatEnabled
+        context.coordinator.interactionController.isLassoQuoteActive = isLassoQuoteActive
+        context.coordinator.interactionController.highlightedQuoteRect = highlightedQuoteRect
         context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
         context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
         context.coordinator.interactionController.onCopySelection = onCopySelection
         context.coordinator.interactionController.onCutSelection = onCutSelection
         context.coordinator.interactionController.onPasteClipboard = onPasteClipboard
         context.coordinator.interactionController.canPasteClipboard = canPasteClipboard
+        context.coordinator.interactionController.onLassoQuoteCompleted = onLassoQuoteCompleted
+        context.coordinator.interactionController.onLassoQuoteCancelled = onLassoQuoteCancelled
+        context.coordinator.interactionController.onQuoteSelectionInAI = onQuoteSelectionInAI
+        context.coordinator.interactionController.onStartLassoQuoteMode = onStartLassoQuoteMode
         context.coordinator.interactionController.syncRendererState(
             gridMode: gridMode,
             isDarkMode: isDarkMode,
@@ -2491,22 +2654,29 @@ public struct MetalCanvasView: NSViewRepresentable {
     }
 
     public func updateNSView(_ nsView: MTKView, context: Context) {
-        if let interactive = nsView as? InteractiveMetalNSView {
-            interactive.onViewportSizeChanged = onViewportSizeChanged
-            interactive.refreshCursorIfNeeded()
-        }
         context.coordinator.interactionController.isInlineTextEditing = isInlineTextEditing
+        context.coordinator.interactionController.isAIChatEnabled = isAIChatEnabled
+        context.coordinator.interactionController.isLassoQuoteActive = isLassoQuoteActive
+        context.coordinator.interactionController.highlightedQuoteRect = highlightedQuoteRect
         context.coordinator.interactionController.onRequestTextEdit = onRequestTextEdit
         context.coordinator.interactionController.onPencilDoubleTap = onPencilDoubleTap
         context.coordinator.interactionController.onCopySelection = onCopySelection
         context.coordinator.interactionController.onCutSelection = onCutSelection
         context.coordinator.interactionController.onPasteClipboard = onPasteClipboard
         context.coordinator.interactionController.canPasteClipboard = canPasteClipboard
+        context.coordinator.interactionController.onLassoQuoteCompleted = onLassoQuoteCompleted
+        context.coordinator.interactionController.onLassoQuoteCancelled = onLassoQuoteCancelled
+        context.coordinator.interactionController.onQuoteSelectionInAI = onQuoteSelectionInAI
+        context.coordinator.interactionController.onStartLassoQuoteMode = onStartLassoQuoteMode
         context.coordinator.interactionController.syncRendererState(
             gridMode: gridMode,
             isDarkMode: isDarkMode,
             hiddenElementIDs: hiddenElementIDs
         )
+        if let interactive = nsView as? InteractiveMetalNSView {
+            interactive.onViewportSizeChanged = onViewportSizeChanged
+            interactive.refreshCursorIfNeeded()
+        }
     }
 
     @MainActor
@@ -2611,6 +2781,12 @@ public struct MetalCanvasView: NSViewRepresentable {
                         if self.interactionController.handleDeleteKey() {
                             return true
                         }
+                    }
+
+                    if self.interactionController.isLassoQuoteActive && keyCode == 53 {
+                        self.interactionController.handlePointerCancelled()
+                        self.interactionController.onLassoQuoteCancelled?()
+                        return true
                     }
 
                     if self.interactionController.isCreatingMultiPointLinear,

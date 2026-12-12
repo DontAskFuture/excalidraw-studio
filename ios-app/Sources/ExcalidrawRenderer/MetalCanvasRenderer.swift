@@ -167,6 +167,18 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
             if showDraftLinearHandles != oldValue { requestRedraw() }
         }
     }
+    /// Transient freehand circle/lasso loop while quoting a region into AI Chat (never mutates scene).
+    public var lassoQuotePoints: [CGPoint] = [] {
+        didSet {
+            if lassoQuotePoints != oldValue { requestRedraw() }
+        }
+    }
+    /// Temporary glowing highlight rect when clicking or hovering an AI quote chip in chat.
+    public var highlightedQuoteRect: CGRect? = nil {
+        didSet {
+            if highlightedQuoteRect != oldValue { requestRedraw() }
+        }
+    }
 
     // MARK: - Cache & Render Loop Telemetry (useful for profiling & unit tests)
 
@@ -1041,6 +1053,49 @@ public final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
                 closed: true
             )
             encodeTransientMesh(TessellatedMesh(strokeVertices: ringVerts), uniforms: &overlayUniforms, encoder: encoder)
+        }
+
+        // 6. Optional AI Chat quoted-region highlight pulse & live Circle-to-Quote lasso overlay.
+        if let quoteRect = highlightedQuoteRect, !quoteRect.isNull, !quoteRect.isEmpty {
+            let safeZoom = max(Float(camera.zoom), 0.1)
+            let highlightAccent = SIMD4<Float>(0.42, 0.36, 0.96, 1.0)
+            let paddedRect = quoteRect.insetBy(dx: -8.0 / CGFloat(safeZoom), dy: -8.0 / CGFloat(safeZoom))
+            let highlightMesh = Tessellator.tessellateSelection(
+                elements: [],
+                selectedIDs: [],
+                zoom: safeZoom,
+                marqueeRect: paddedRect,
+                accentColor: highlightAccent
+            )
+            encodeTransientMesh(highlightMesh, uniforms: &overlayUniforms, encoder: encoder)
+        }
+
+        if lassoQuotePoints.count >= 2 {
+            let safeZoom = max(Float(camera.zoom), 0.1)
+            let pts = lassoQuotePoints.map { SIMD2<Float>(Float($0.x), Float($0.y)) }
+            let haloVerts = Tessellator.tessellatePolyline(
+                pts,
+                width: 6.5 / safeZoom,
+                color: SIMD4<Float>(0.42, 0.36, 0.96, 0.22),
+                closed: false
+            )
+            let coreVerts = Tessellator.tessellatePolyline(
+                pts,
+                width: 2.2 / safeZoom,
+                color: SIMD4<Float>(0.42, 0.36, 0.96, 0.95),
+                closed: false
+            )
+            var closingVerts: [CanvasVertex] = []
+            if let first = pts.first, let last = pts.last, pts.count >= 3 {
+                closingVerts = Tessellator.tessellatePolyline(
+                    [last, first],
+                    width: 1.4 / safeZoom,
+                    color: SIMD4<Float>(0.42, 0.36, 0.96, 0.42),
+                    closed: false
+                )
+            }
+            let combined = haloVerts + coreVerts + closingVerts
+            encodeTransientMesh(TessellatedMesh(strokeVertices: combined), uniforms: &overlayUniforms, encoder: encoder)
         }
 
         encoder.endEncoding()

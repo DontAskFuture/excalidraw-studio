@@ -11,6 +11,7 @@ let package = Package(
         .library(name: "ExcalidrawCore", targets: ["ExcalidrawCore"]),
         .library(name: "ExcalidrawRenderer", targets: ["ExcalidrawRenderer"]),
         .library(name: "ExcalidrawSync", targets: ["ExcalidrawSync"]),
+        .library(name: "ExcalidrawAI", targets: ["ExcalidrawAI"]),
         .library(name: "ExcalidrawApp", targets: ["ExcalidrawApp"]),
         .executable(name: "ExcalidrawStudioMac", targets: ["ExcalidrawStudioMac"])
     ],
@@ -28,12 +29,16 @@ let package = Package(
             dependencies: ["ExcalidrawCore"]
         ),
         .target(
-            name: "ExcalidrawApp",
+            name: "ExcalidrawAI",
             dependencies: ["ExcalidrawCore", "ExcalidrawRenderer", "ExcalidrawSync"]
+        ),
+        .target(
+            name: "ExcalidrawApp",
+            dependencies: ["ExcalidrawCore", "ExcalidrawRenderer", "ExcalidrawSync", "ExcalidrawAI"]
         ),
         .executableTarget(
             name: "ExcalidrawStudioMac",
-            dependencies: ["ExcalidrawApp", "ExcalidrawCore", "ExcalidrawRenderer", "ExcalidrawSync"]
+            dependencies: ["ExcalidrawApp", "ExcalidrawCore", "ExcalidrawRenderer", "ExcalidrawSync", "ExcalidrawAI"]
         ),
         .testTarget(
             name: "ExcalidrawCoreTests",
@@ -48,8 +53,12 @@ let package = Package(
             dependencies: ["ExcalidrawSync", "ExcalidrawCore"]
         ),
         .testTarget(
+            name: "ExcalidrawAITests",
+            dependencies: ["ExcalidrawAI", "ExcalidrawCore", "ExcalidrawRenderer", "ExcalidrawSync"]
+        ),
+        .testTarget(
             name: "ExcalidrawAppTests",
-            dependencies: ["ExcalidrawApp", "ExcalidrawCore", "ExcalidrawSync"]
+            dependencies: ["ExcalidrawApp", "ExcalidrawCore", "ExcalidrawSync", "ExcalidrawAI"]
         )
     ]
 )

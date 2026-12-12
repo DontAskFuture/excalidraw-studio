@@ -23,13 +23,22 @@ final class ExcalidrawMacAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // When idle (no unsaved edits), quit immediately with zero delay or disk I/O.
-        guard let vm = viewModel, vm.hasUnsavedChanges, !isFlushingBeforeTerminate else {
+        guard let vm = viewModel, !isFlushingBeforeTerminate else {
+            return .terminateNow
+        }
+        let needsSave = vm.hasUnsavedChanges
+        let needsAIShutdown = vm.aiChat.isEnabled
+        guard needsSave || needsAIShutdown else {
             return .terminateNow
         }
         isFlushingBeforeTerminate = true
         Task { @MainActor in
-            await vm.flushPendingAutosave()
+            if needsSave {
+                await vm.flushPendingAutosave()
+            }
+            if needsAIShutdown {
+                await vm.aiChat.shutdown()
+            }
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -136,6 +145,26 @@ struct ExcalidrawStudioMacMain: App {
                     Button("None") { viewModel.gridMode = .none }
                     Button("Dots") { viewModel.gridMode = .dots }
                     Button("Lines") { viewModel.gridMode = .lines }
+                }
+
+                if viewModel.aiChat.isEnabled {
+                    Divider()
+
+                    Button(viewModel.aiChat.isDrawerOpen ? "Hide AI Chat" : "Show AI Chat") {
+                        viewModel.aiChat.isDrawerOpen.toggle()
+                    }
+                    .keyboardShortcut("l", modifiers: [.command, .shift])
+
+                    Button("Quote Selection in AI Chat") {
+                        viewModel.aiChat.quoteCurrentSelection(from: viewModel)
+                    }
+                    .keyboardShortcut("k", modifiers: [.command, .shift])
+                    .disabled(viewModel.sceneStore.selectedElementIDs.isEmpty)
+
+                    Button("Circle to Quote in AI Chat") {
+                        viewModel.aiChat.toggleLassoQuoteMode()
+                    }
+                    .keyboardShortcut("q", modifiers: [.command, .shift])
                 }
             }
         }

@@ -1,3 +1,4 @@
+import ExcalidrawAI
 import ExcalidrawCore
 import ExcalidrawRenderer
 import ExcalidrawSync
@@ -10,6 +11,7 @@ import AppKit
 /// live SSE status indicator), Apple Pencil palm rejection, grid style, and scene export.
 public struct SettingsSheetView: View {
     @ObservedObject public var viewModel: WorkspaceViewModel
+    @ObservedObject private var aiChat: AIChatViewModel
     @Environment(\.dismiss) private var dismiss
 
     @State private var draftMode: WorkspaceMode = .local
@@ -17,9 +19,11 @@ public struct SettingsSheetView: View {
     @State private var isTestingConnection: Bool = false
     @State private var connectionTestMessage: String?
     @State private var connectionTestSucceeded: Bool?
+    @State private var draftAPIKey: String = ""
 
     public init(viewModel: WorkspaceViewModel) {
         self.viewModel = viewModel
+        self._aiChat = ObservedObject(wrappedValue: viewModel.aiChat)
     }
 
     public var body: some View {
@@ -241,6 +245,142 @@ public struct SettingsSheetView: View {
                     #endif
                 }
 
+                // AI Assistant (Opt-In Toggle, agy ACP or Direct API Key, Long-Term Memory)
+                Section {
+                    Toggle(isOn: $aiChat.isEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Enable AI Chat in Drawing")
+                            Text("When off, zero AI UI, background workers, or dreaming tasks run.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(StudioPalette.accentColor)
+
+                    if aiChat.isEnabled {
+                        Picker(
+                            "LLM Backend",
+                            selection: Binding(
+                                get: { aiChat.settings.providerKind },
+                                set: { aiChat.selectProvider($0) }
+                            )
+                        ) {
+                            ForEach(AIProviderKind.availableOnCurrentPlatform) { kind in
+                                Text(kind.displayName).tag(kind)
+                            }
+                        }
+
+                        if aiChat.settings.providerKind.isCodingAgentCLI {
+                            let cliName = aiChat.settings.providerKind.shortBadgeName
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(aiHealthColor)
+                                    .frame(width: 8, height: 8)
+                                Text(aiChat.providerHealth?.diagnosticMessage ?? "Ready to check \(aiChat.settings.providerKind.displayName)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    Task { await aiChat.refreshHealth() }
+                                } label: {
+                                    if aiChat.isCheckingHealth {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Label("Check \(cliName)", systemImage: "arrow.clockwise")
+                                            .font(.caption)
+                                    }
+                                }
+                                .disabled(aiChat.isCheckingHealth)
+                            }
+
+                            Picker("Model", selection: $aiChat.settings.modelID) {
+                                ForEach(aiChat.availableModelsForActiveProvider) { descriptor in
+                                    Text(descriptor.displayName).tag(descriptor.id)
+                                }
+                            }
+
+                            if aiChat.settings.providerKind == .codexCLI {
+                                TextField("Custom model ID (optional)", text: $aiChat.settings.modelID)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 12, design: .monospaced))
+                            }
+
+                            if aiChat.settings.providerKind == .antigravityACP || aiChat.settings.providerKind == .claudeCodeCLI {
+                                Picker("Reasoning Effort", selection: $aiChat.settings.reasoningEffort) {
+                                    ForEach(AIReasoningEffort.allCases) { level in
+                                        Text(level.displayName).tag(level)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                            }
+
+                            TextField("Custom \(cliName) path (optional)", text: $aiChat.settings.customBinaryPath)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+                        } else {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("API Key (Keychain)")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    if aiChat.hasAPIKey(for: aiChat.settings.providerKind) {
+                                        Label("Saved", systemImage: "checkmark.shield.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(StudioPalette.liveGreen)
+                                    }
+                                }
+                                HStack(spacing: 8) {
+                                    SecureField("Paste API key…", text: $draftAPIKey)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 12, design: .monospaced))
+                                    Button("Save Key") {
+                                        let toSave = draftAPIKey
+                                        draftAPIKey = ""
+                                        Task { await aiChat.saveAPIKey(toSave, for: aiChat.settings.providerKind) }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(StudioPalette.accentColor)
+                                    .disabled(draftAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                                    if aiChat.hasAPIKey(for: aiChat.settings.providerKind) {
+                                        Button("Clear") {
+                                            Task { await aiChat.saveAPIKey("", for: aiChat.settings.providerKind) }
+                                        }
+                                        .buttonStyle(.bordered)
+                                    }
+                                }
+                            }
+
+                            TextField("Model ID", text: $aiChat.settings.modelID)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+
+                            if aiChat.settings.providerKind == .openAICompatibleAPI {
+                                TextField("Base URL (OpenAI / OpenRouter / Ollama)", text: $aiChat.settings.apiBaseURL)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 12, design: .monospaced))
+                            }
+                        }
+
+                        Toggle("Include diagram & quote PNG crops", isOn: $aiChat.settings.includeDiagramImage)
+                            .tint(StudioPalette.accentColor)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Picker("Long-Term Memory (Dreaming)", selection: $aiChat.settings.dreamMode) {
+                                ForEach(AIDreamMode.allCases) { mode in
+                                    Text(mode.displayName).tag(mode)
+                                }
+                            }
+                            Text("Consolidates durable decisions and style preferences into portable MEMORY.md files only after undreamed chats go idle (0% idle CPU).")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("AI Assistant")
+                }
+
                 // Export Active Scene
                 Section {
                     ForEach(ExportFormat.allCases) { format in
@@ -298,6 +438,15 @@ public struct SettingsSheetView: View {
         }
         .buttonStyle(.plain)
         .help("Default new scene background: \(label)")
+    }
+
+    private var aiHealthColor: Color {
+        switch aiChat.providerHealth?.status {
+        case .healthy: return StudioPalette.liveGreen
+        case .unauthenticated, .unconfigured: return StudioPalette.warningOrange
+        case .unavailable: return StudioPalette.dangerRed
+        case nil: return .secondary
+        }
     }
 
     private var sseStatusColor: Color {

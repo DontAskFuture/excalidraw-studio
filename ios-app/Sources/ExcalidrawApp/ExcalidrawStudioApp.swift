@@ -104,6 +104,26 @@ public struct ExcalidrawStudioApp: App {
                     Button("Dots") { viewModel.gridMode = .dots }
                     Button("Lines") { viewModel.gridMode = .lines }
                 }
+
+                if viewModel.aiChat.isEnabled {
+                    Divider()
+
+                    Button(viewModel.aiChat.isDrawerOpen ? "Hide AI Chat" : "Show AI Chat") {
+                        viewModel.aiChat.isDrawerOpen.toggle()
+                    }
+                    .keyboardShortcut("l", modifiers: [.command, .shift])
+
+                    Button("Quote Selection in AI Chat") {
+                        viewModel.aiChat.quoteCurrentSelection(from: viewModel)
+                    }
+                    .keyboardShortcut("k", modifiers: [.command, .shift])
+                    .disabled(viewModel.sceneStore.selectedElementIDs.isEmpty)
+
+                    Button("Circle to Quote in AI Chat") {
+                        viewModel.aiChat.toggleLassoQuoteMode()
+                    }
+                    .keyboardShortcut("q", modifiers: [.command, .shift])
+                }
             }
         }
     }

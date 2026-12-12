@@ -13,17 +13,24 @@ public enum CanvasSnapshotRenderer {
 
     // MARK: - CoreGraphics Offscreen Rasterization (CGImage & PNG)
 
-    /// Renders an `ExcalidrawDocument` into an sRGB `CGImage` using `CoreGraphics` + `CoreText`.
+    /// Renders an `ExcalidrawDocument` (or an optional scene-space `cropRect`) into an sRGB `CGImage`
+    /// using `CoreGraphics` + `CoreText`.
     public static func renderCGImage(
         document: ExcalidrawDocument,
         scale: CGFloat = 2.0,
         padding: CGFloat = 32.0,
         maxDimension: CGFloat = 4096.0,
-        darkMode: Bool = false
+        darkMode: Bool = false,
+        cropRect: CGRect? = nil
     ) -> CGImage? {
         let active = document.activeElements
-        let contentBounds = ElementGeometry.sceneBounds(of: active)
-            ?? CGRect(x: 0, y: 0, width: 400, height: 240)
+        let contentBounds: CGRect
+        if let cropRect, !cropRect.isNull, !cropRect.isEmpty {
+            contentBounds = cropRect.standardized
+        } else {
+            contentBounds = ElementGeometry.sceneBounds(of: active)
+                ?? CGRect(x: 0, y: 0, width: 400, height: 240)
+        }
 
         let safePad = max(padding, 0)
         let viewRect = CGRect(
@@ -102,15 +109,23 @@ public enum CanvasSnapshotRenderer {
         return ctx.makeImage()
     }
 
-    /// Renders an `ExcalidrawDocument` directly to PNG-encoded `Data` suitable for iOS Share Sheet
-    /// export and deterministic snapshot verification.
+    /// Renders an `ExcalidrawDocument` (or optional scene-space `cropRect`) directly to PNG-encoded `Data`.
     public static func renderPNG(
         document: ExcalidrawDocument,
         scale: CGFloat = 2.0,
         padding: CGFloat = 32.0,
-        darkMode: Bool = false
+        maxDimension: CGFloat = 4096.0,
+        darkMode: Bool = false,
+        cropRect: CGRect? = nil
     ) -> Data? {
-        guard let cgImage = renderCGImage(document: document, scale: scale, padding: padding, darkMode: darkMode) else {
+        guard let cgImage = renderCGImage(
+            document: document,
+            scale: scale,
+            padding: padding,
+            maxDimension: maxDimension,
+            darkMode: darkMode,
+            cropRect: cropRect
+        ) else {
             return nil
         }
         let mutableData = NSMutableData()

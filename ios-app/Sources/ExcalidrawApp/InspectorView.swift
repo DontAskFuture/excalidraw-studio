@@ -18,6 +18,7 @@ public struct InspectorView: View {
     public var onCopySelection: (() -> Void)?
     public var onPasteClipboard: (() -> Void)?
     public var onSetDefaultBackground: ((String) -> Void)?
+    public var onQuoteSelectionInAI: (() -> Void)?
 
     public init(
         sceneStore: SceneStore,
@@ -27,7 +28,8 @@ public struct InspectorView: View {
         onStyleChanged: @escaping () -> Void = {},
         onCopySelection: (() -> Void)? = nil,
         onPasteClipboard: (() -> Void)? = nil,
-        onSetDefaultBackground: ((String) -> Void)? = nil
+        onSetDefaultBackground: ((String) -> Void)? = nil,
+        onQuoteSelectionInAI: (() -> Void)? = nil
     ) {
         self.sceneStore = sceneStore
         self._gridMode = gridMode
@@ -37,6 +39,7 @@ public struct InspectorView: View {
         self.onCopySelection = onCopySelection
         self.onPasteClipboard = onPasteClipboard
         self.onSetDefaultBackground = onSetDefaultBackground
+        self.onQuoteSelectionInAI = onQuoteSelectionInAI
     }
 
     private var primarySelection: ExcalidrawElement? {
@@ -305,10 +308,24 @@ public struct InspectorView: View {
                 .padding(12)
             }
 
-            // Pinned non-scrolling selection action bar so Delete / Duplicate / Copy stay visible without scrolling.
+            // Pinned non-scrolling selection action bar so Delete / Duplicate / Copy / Quote stay visible without scrolling.
             if !sceneStore.selectedElementIDs.isEmpty {
                 Divider()
                 VStack(spacing: 8) {
+                    if let onQuoteSelectionInAI {
+                        Button {
+                            onQuoteSelectionInAI()
+                        } label: {
+                            Label("Quote in AI Chat", systemImage: "sparkles")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(StudioPalette.accentColor)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7)
+                                .background(StudioPalette.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Attach selected element(s) to AI Chat (⇧⌘K)")
+                    }
                     if onCopySelection != nil || onPasteClipboard != nil {
                         HStack(spacing: 8) {
                             if let onCopySelection {

@@ -30,6 +30,7 @@ struct SceneDragReference: Codable, Transferable, Sendable {
 public struct StudioRootView: View {
     @ObservedObject public var viewModel: WorkspaceViewModel
     @ObservedObject private var sceneStore: SceneStore
+    @ObservedObject private var aiChat: AIChatViewModel
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var systemColorScheme
 
@@ -47,6 +48,7 @@ public struct StudioRootView: View {
     public init(viewModel: WorkspaceViewModel) {
         self.viewModel = viewModel
         self._sceneStore = ObservedObject(wrappedValue: viewModel.sceneStore)
+        self._aiChat = ObservedObject(wrappedValue: viewModel.aiChat)
     }
 
     private enum SidebarPromptAction: Identifiable {
@@ -389,104 +391,161 @@ public struct StudioRootView: View {
     // MARK: Canvas Workspace
 
     private var canvasDetailWorkspace: some View {
-        ZStack {
-            // 1. 120Hz ProMotion Metal GPU Canvas
-            MetalCanvasView(
-                sceneStore: sceneStore,
-                gridMode: viewModel.gridMode,
-                isDarkMode: viewModel.effectiveDarkMode,
-                hiddenElementIDs: viewModel.inlineTextSession?.textElementID.map { [$0] } ?? [],
-                isInlineTextEditing: viewModel.inlineTextSession != nil,
-                applePencilOnlyDrawing: viewModel.applePencilOnlyDrawing,
-                onViewportSizeChanged: { size in
-                    viewModel.viewportSize = size
-                },
-                onRequestTextEdit: { scenePoint, element in
-                    viewModel.beginTextEdit(at: scenePoint, targetElement: element)
-                },
-                onPencilDoubleTap: {
-                    viewModel.handlePencilDoubleTap()
-                },
-                onCopySelection: {
-                    _ = viewModel.copySelectedElements()
-                },
-                onCutSelection: {
-                    _ = viewModel.cutSelectedElements()
-                },
-                onPasteClipboard: { targetPoint in
-                    _ = viewModel.pasteFromClipboard(at: targetPoint)
-                },
-                canPasteClipboard: {
-                    viewModel.canPasteFromClipboard
-                }
-            )
-            .ignoresSafeArea(edges: [.bottom])
-
-            // 2. Transparent ~9ms PencilKit Ink Overlay (active ONLY for Freedraw tool on iOS/iPadOS)
-            #if canImport(UIKit)
-            PencilKitInkOverlay(
-                isActive: sceneStore.activeTool == .freedraw && viewModel.inlineTextSession == nil,
-                pencilOnly: viewModel.applePencilOnlyDrawing,
-                strokeColorHex: sceneStore.activeStrokeColor,
-                strokeWidth: sceneStore.activeStrokeWidth,
-                opacity: sceneStore.activeOpacity,
-                camera: sceneStore.camera,
-                onCommitElement: { freedrawElement in
-                    sceneStore.addElement(freedrawElement, select: false)
-                }
-            )
-            .allowsHitTesting(sceneStore.activeTool == .freedraw && viewModel.inlineTextSession == nil)
-            .ignoresSafeArea(edges: [.bottom])
-            #endif
-
-            // 3. Direct On-Canvas Inline Text Editor (matches web Excalidraw centered in-shape editing)
-            if let session = viewModel.inlineTextSession {
-                InlineTextEditorOverlay(
-                    session: Binding(
-                        get: { viewModel.inlineTextSession ?? session },
-                        set: { viewModel.inlineTextSession = $0 }
-                    ),
-                    camera: sceneStore.camera,
-                    canvasBackgroundHex: sceneStore.document.appState.viewBackgroundColor,
+        HStack(spacing: 0) {
+            ZStack {
+                // 1. 120Hz ProMotion Metal GPU Canvas
+                MetalCanvasView(
+                    sceneStore: sceneStore,
+                    gridMode: viewModel.gridMode,
                     isDarkMode: viewModel.effectiveDarkMode,
-                    onCommit: { viewModel.commitInlineTextEdit() }
+                    hiddenElementIDs: viewModel.inlineTextSession?.textElementID.map { [$0] } ?? [],
+                    isInlineTextEditing: viewModel.inlineTextSession != nil,
+                    isAIChatEnabled: aiChat.isEnabled,
+                    isLassoQuoteActive: aiChat.isEnabled && aiChat.isLassoQuoteActive,
+                    highlightedQuoteRect: aiChat.highlightedQuoteRect,
+                    applePencilOnlyDrawing: viewModel.applePencilOnlyDrawing,
+                    onViewportSizeChanged: { size in
+                        viewModel.viewportSize = size
+                    },
+                    onRequestTextEdit: { scenePoint, element in
+                        viewModel.beginTextEdit(at: scenePoint, targetElement: element)
+                    },
+                    onPencilDoubleTap: {
+                        viewModel.handlePencilDoubleTap()
+                    },
+                    onCopySelection: {
+                        _ = viewModel.copySelectedElements()
+                    },
+                    onCutSelection: {
+                        _ = viewModel.cutSelectedElements()
+                    },
+                    onPasteClipboard: { targetPoint in
+                        _ = viewModel.pasteFromClipboard(at: targetPoint)
+                    },
+                    canPasteClipboard: {
+                        viewModel.canPasteFromClipboard
+                    },
+                    onLassoQuoteCompleted: { points in
+                        aiChat.captureLassoQuote(points: points, from: viewModel)
+                    },
+                    onLassoQuoteCancelled: {
+                        aiChat.cancelLassoQuoteMode()
+                    },
+                    onQuoteSelectionInAI: {
+                        aiChat.quoteCurrentSelection(from: viewModel)
+                    },
+                    onStartLassoQuoteMode: {
+                        aiChat.toggleLassoQuoteMode()
+                    }
                 )
                 .ignoresSafeArea(edges: [.bottom])
-            }
 
-            // 4. Floating HUD Chrome (Top Dock, Inspector, Utility Controls, Status Badges)
-            VStack(spacing: 0) {
-                topHUDBar
-                    .padding(.top, 10)
-                    .padding(.horizontal, 12)
-
-                HStack(alignment: .top) {
-                    if showInspector {
-                        InspectorView(
-                            sceneStore: sceneStore,
-                            gridMode: $viewModel.gridMode,
-                            isDarkMode: viewModel.effectiveDarkMode,
-                            defaultCanvasBackgroundHex: viewModel.defaultCanvasBackgroundHex,
-                            onStyleChanged: { viewModel.scheduleDebouncedAutosave() },
-                            onCopySelection: { _ = viewModel.copySelectedElements() },
-                            onPasteClipboard: { _ = viewModel.pasteFromClipboard() },
-                            onSetDefaultBackground: { viewModel.defaultCanvasBackgroundHex = $0 }
-                        )
-                        .padding(.leading, 12)
-                        .padding(.top, 10)
-                        .transition(.move(edge: .leading).combined(with: .opacity))
+                // 2. Transparent ~9ms PencilKit Ink Overlay (active ONLY for Freedraw tool on iOS/iPadOS)
+                #if canImport(UIKit)
+                PencilKitInkOverlay(
+                    isActive: sceneStore.activeTool == .freedraw && viewModel.inlineTextSession == nil && !aiChat.isLassoQuoteActive,
+                    pencilOnly: viewModel.applePencilOnlyDrawing,
+                    strokeColorHex: sceneStore.activeStrokeColor,
+                    strokeWidth: sceneStore.activeStrokeWidth,
+                    opacity: sceneStore.activeOpacity,
+                    camera: sceneStore.camera,
+                    onCommitElement: { freedrawElement in
+                        sceneStore.addElement(freedrawElement, select: false)
                     }
-                    Spacer()
+                )
+                .allowsHitTesting(sceneStore.activeTool == .freedraw && viewModel.inlineTextSession == nil && !aiChat.isLassoQuoteActive)
+                .ignoresSafeArea(edges: [.bottom])
+                #endif
+
+                // 3. Direct On-Canvas Inline Text Editor (matches web Excalidraw centered in-shape editing)
+                if let session = viewModel.inlineTextSession {
+                    InlineTextEditorOverlay(
+                        session: Binding(
+                            get: { viewModel.inlineTextSession ?? session },
+                            set: { viewModel.inlineTextSession = $0 }
+                        ),
+                        camera: sceneStore.camera,
+                        canvasBackgroundHex: sceneStore.document.appState.viewBackgroundColor,
+                        isDarkMode: viewModel.effectiveDarkMode,
+                        onCommit: { viewModel.commitInlineTextEdit() }
+                    )
+                    .ignoresSafeArea(edges: [.bottom])
                 }
 
-                Spacer()
+                // 4. Floating HUD Chrome (Top Dock, Inspector, Lasso Banner, Status Badges)
+                VStack(spacing: 0) {
+                    topHUDBar
+                        .padding(.top, 10)
+                        .padding(.horizontal, 12)
 
-                bottomStatusBar
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 12)
+                    if aiChat.isEnabled && aiChat.isLassoQuoteActive {
+                        HStack(spacing: 8) {
+                            Image(systemName: "lasso.badge.sparkles")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white)
+                            Text("Draw a circle around any region to quote into AI Chat")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white)
+                            Button("Cancel") {
+                                aiChat.cancelLassoQuoteMode()
+                            }
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.white.opacity(0.22), in: Capsule())
+                            .foregroundStyle(.white)
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(StudioPalette.accentColor, in: Capsule())
+                        .shadow(color: StudioPalette.accentColor.opacity(0.35), radius: 8, y: 3)
+                        .padding(.top, 8)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+
+                    HStack(alignment: .top) {
+                        if showInspector {
+                            InspectorView(
+                                sceneStore: sceneStore,
+                                gridMode: $viewModel.gridMode,
+                                isDarkMode: viewModel.effectiveDarkMode,
+                                defaultCanvasBackgroundHex: viewModel.defaultCanvasBackgroundHex,
+                                onStyleChanged: { viewModel.scheduleDebouncedAutosave() },
+                                onCopySelection: { _ = viewModel.copySelectedElements() },
+                                onPasteClipboard: { _ = viewModel.pasteFromClipboard() },
+                                onSetDefaultBackground: { viewModel.defaultCanvasBackgroundHex = $0 },
+                                onQuoteSelectionInAI: aiChat.isEnabled ? { aiChat.quoteCurrentSelection(from: viewModel) } : nil
+                            )
+                            .padding(.leading, 12)
+                            .padding(.top, 10)
+                            .transition(.move(edge: .leading).combined(with: .opacity))
+                        }
+                        Spacer()
+                    }
+
+                    Spacer()
+
+                    bottomStatusBar
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 12)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if aiChat.isEnabled && aiChat.isDrawerOpen {
+                AIChatDrawerView(
+                    workspaceVM: viewModel,
+                    aiChat: aiChat,
+                    onOpenSettings: { showSettingsSheet = true }
+                )
+                .frame(width: 370)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
         .animation(.easeInOut(duration: 0.2), value: showInspector)
+        .animation(.easeInOut(duration: 0.2), value: aiChat.isDrawerOpen)
+        .animation(.easeInOut(duration: 0.16), value: aiChat.isLassoQuoteActive)
         .animation(.easeInOut(duration: 0.22), value: viewModel.liveSyncIndicatorText)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -540,6 +599,24 @@ public struct StudioRootView: View {
                     Label("Inspector", systemImage: "slider.horizontal.3")
                 }
                 .help("Toggle Style Inspector")
+
+                Button {
+                    if !aiChat.isEnabled {
+                        aiChat.isEnabled = true
+                    } else {
+                        aiChat.isDrawerOpen.toggle()
+                    }
+                } label: {
+                    Label(
+                        "AI Chat",
+                        systemImage: (aiChat.isEnabled && aiChat.isDrawerOpen) ? "sparkles.rectangle.stack.fill" : "sparkles"
+                    )
+                }
+                .help(
+                    !aiChat.isEnabled
+                        ? "Enable & Open AI Chat Drawer (disable anytime in Settings)"
+                        : (aiChat.isDrawerOpen ? "Hide AI Chat Drawer (⇧⌘L)" : "Show AI Chat Drawer (⇧⌘L)")
+                )
 
                 Button {
                     viewModel.refreshCodeFromCanvas()

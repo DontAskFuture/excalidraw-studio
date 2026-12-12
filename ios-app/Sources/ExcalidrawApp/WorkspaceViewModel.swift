@@ -1,5 +1,6 @@
 import Combine
 import CoreGraphics
+import ExcalidrawAI
 import ExcalidrawCore
 import ExcalidrawRenderer
 import ExcalidrawSync
@@ -230,6 +231,7 @@ public final class WorkspaceViewModel: ObservableObject {
     // MARK: Core Dependencies
 
     public let sceneStore: SceneStore
+    public let aiChat: AIChatViewModel
     private let userDefaults: UserDefaults
     private var client: any StudioWorkspaceClient
     private var remoteClient: RemoteStudioClient?
@@ -362,13 +364,16 @@ public final class WorkspaceViewModel: ObservableObject {
         self.effectiveDarkMode = (savedAppearance == .dark)
         self.autosaveInterval = savedInterval
 
+        let initialAIURL: URL
         if let initialClient {
             self.client = initialClient
             self.remoteClient = initialClient as? RemoteStudioClient
             self.hasInjectedClient = true
+            initialAIURL = (initialClient as? LocalFileWorkspaceStore)?.rootURL ?? Self.localDocumentsWorkspaceURL()
         } else if savedMode == .remote, let remote = try? RemoteStudioClient(serverURLString: savedURL) {
             self.client = remote
             self.remoteClient = remote
+            initialAIURL = Self.localDocumentsWorkspaceURL()
         } else {
             self.workspaceMode = .local
             // Resolve local Documents path synchronously (no main-thread iCloud IPC);
@@ -376,7 +381,9 @@ public final class WorkspaceViewModel: ObservableObject {
             let localURL = Self.localDocumentsWorkspaceURL()
             self.client = LocalFileWorkspaceStore(rootURL: localURL)
             self.remoteClient = nil
+            initialAIURL = localURL
         }
+        self.aiChat = AIChatViewModel(workspaceRootURL: initialAIURL, userDefaults: userDefaults)
 
         setupBindings()
     }
@@ -542,6 +549,7 @@ public final class WorkspaceViewModel: ObservableObject {
             if let existing = client as? LocalFileWorkspaceStore, existing.rootURL != bestLocalURL.standardizedFileURL {
                 client = LocalFileWorkspaceStore(rootURL: bestLocalURL)
             }
+            await aiChat.updateWorkspaceRootURL(bestLocalURL)
         }
         await reloadWorkspace(selectInitialScene: true)
         startLiveSubscriptions()
@@ -567,6 +575,7 @@ public final class WorkspaceViewModel: ObservableObject {
             workspaceMode = .local
             liveSyncState = .connected
             userDefaults.set(WorkspaceMode.local.rawValue, forKey: DefaultsKey.workspaceMode)
+            await aiChat.updateWorkspaceRootURL(localURL)
 
         case .remote:
             do {
@@ -620,6 +629,7 @@ public final class WorkspaceViewModel: ObservableObject {
                     sceneStore.loadDocument(.empty())
                     isSuppressingAutosave = false
                     resetDirtyTrackingForCleanLoad()
+                    await aiChat.syncActiveProject(projectSlug: firstProject.slug)
                 } else {
                     selectedProjectSlug = nil
                     selectedSceneSlug = nil
@@ -628,6 +638,7 @@ public final class WorkspaceViewModel: ObservableObject {
                     sceneStore.loadDocument(.empty())
                     isSuppressingAutosave = false
                     resetDirtyTrackingForCleanLoad()
+                    await aiChat.syncActiveProject(projectSlug: nil)
                 }
             } else if let proj = selectedProjectSlug, let scene = selectedSceneSlug {
                 let stillExists = loadedProjects
@@ -657,6 +668,7 @@ public final class WorkspaceViewModel: ObservableObject {
         inlineTextSession = nil
         defer { isLoading = false }
 
+        let previousProject = currentProject
         do {
             let doc = try await client.getScene(project: project, scene: scene)
             selectedProjectSlug = project
@@ -678,9 +690,25 @@ public final class WorkspaceViewModel: ObservableObject {
             }
 
             await loadCompanionCode(project: project, scene: scene)
+            await aiChat.syncActiveProject(
+                projectSlug: project,
+                previousProjectName: previousProject?.name,
+                previousScenes: previousProject?.scenes ?? [],
+                sceneLoader: previousProject.map { prev in
+                    let prevSlug = prev.slug
+                    return { [weak self] sceneSlug in
+                        await self?.fetchSceneDocumentForAI(project: prevSlug, scene: sceneSlug)
+                    }
+                }
+            )
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    /// Reads any scene document in the workspace for AI project-level summaries and dreaming.
+    public func fetchSceneDocumentForAI(project: String, scene: String) async -> ExcalidrawDocument? {
+        try? await client.getScene(project: project, scene: scene)
     }
 
     /// Resolves `effectiveDarkMode` from `appearanceMode` and the host SwiftUI `ColorScheme`.
